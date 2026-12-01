@@ -57,7 +57,7 @@ fetch = [
     # get_eq_valuation (#628). Capped <2.8: 2.8.0 makes get_mkt_margin_interest
     # raise ValueError for code-less from/to calls and changes its columns,
     # which daily_fetch's margin ingestion still relies on.
-    "jquants-api-client>=2.7.0,<2.8",
+    "jquants-api-client>=2.7.0,<2.9",
 ]
 [project.scripts]
 jquants-mcp = "jquants_mcp.cli:main"
