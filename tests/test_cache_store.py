@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from datetime import date, timedelta
@@ -2472,6 +2473,92 @@ class TestCrossSectionIndexes:
         assert "idx_msr_date" in idx
         assert "idx_mmi_date" not in idx  # table absent -> index skipped
         conn.close()
+
+    def test_short_sale_report_disc_date_index_is_used(self, tmp_path: Path):
+        """The bulk table gets a disc_date index once an importer has created it."""
+        from jquants_mcp.cache.schema import BULK_TABLES, ensure_cross_section_indexes, generate_ddl
+
+        conn = sqlite3.connect(str(tmp_path / "c.db"))
+        conn.execute(
+            generate_ddl("markets_short_sale_report", BULK_TABLES["markets_short_sale_report"])
+        )
+        ensure_cross_section_indexes(conn)
+        plan = " ".join(
+            str(r[-1])
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT MAX(disc_date) FROM markets_short_sale_report"
+            )
+        )
+        assert "idx_mssr_disc_date" in plan
+        conn.close()
+
+
+class TestShortSaleReportTable:
+    """CacheStore readers for the bulk table markets_short_sale_report."""
+
+    def _seed(self, cache: CacheStore, rows: list[tuple[str, str, str, dict]]) -> None:
+        from jquants_mcp.cache.schema import BULK_TABLES, generate_ddl
+
+        conn = cache._ensure_connection()
+        conn.execute(
+            generate_ddl("markets_short_sale_report", BULK_TABLES["markets_short_sale_report"])
+        )
+        for code, disc, rep, rec in rows:
+            conn.execute(
+                "INSERT INTO markets_short_sale_report VALUES (?, ?, ?, ?, ?)",
+                (code, disc, rep, json.dumps(rec), time.time()),
+            )
+        conn.commit()
+
+    def test_absent_table(self, cache_store: CacheStore):
+        assert cache_store.get_short_sale_report_disc_range() is None
+        assert cache_store.get_short_sale_report_rows(code="72030") == []
+
+    def test_empty_table(self, cache_store: CacheStore):
+        self._seed(cache_store, [])
+        assert cache_store.get_short_sale_report_disc_range() is None
+
+    def test_range_and_filters(self, cache_store: CacheStore):
+        self._seed(
+            cache_store,
+            [
+                ("72030", "2026-12-01", "A", {"Code": "72030", "CalcDate": "2026-11-27"}),
+                ("72030", "2026-12-02", "A", {"Code": "72030", "CalcDate": "2026-11-30 00:00:00"}),
+                ("67580", "2026-12-03", "C", {"Code": "67580", "CalcDate": "2026-11-30"}),
+            ],
+        )
+        assert cache_store.get_short_sale_report_disc_range() == ("2026-12-01", "2026-12-03")
+        rows = cache_store.get_short_sale_report_rows(
+            code="72030", disc_date_from="2026-12-02", disc_date_to="2026-12-03"
+        )
+        assert [r["CalcDate"] for r in rows] == ["2026-11-30 00:00:00"]
+        # CalcDate is compared on its date part
+        rows = cache_store.get_short_sale_report_rows(calc_date="2026-11-30")
+        assert [r["Code"] for r in rows] == ["72030", "67580"]
+        assert cache_store.get_short_sale_report_disc_dates("2026-12-02", "2026-12-03") == {
+            "2026-12-02",
+            "2026-12-03",
+        }
+
+    def test_numeric_code_is_returned_as_a_string(self, cache_store: CacheStore):
+        """bulk_fetch_all.py stores Code as a number; the API returns a string."""
+        self._seed(cache_store, [("72030", "2026-12-01", "A", {"Code": 72030})])
+        assert cache_store.get_short_sale_report_rows()[0]["Code"] == "72030"
+
+    def test_latest_disc_date_respects_the_plan_window(self, cache_store: CacheStore):
+        recent = (date.today() - timedelta(days=7)).isoformat()
+        older = (date.today() - timedelta(days=200)).isoformat()
+        self._seed(
+            cache_store,
+            [("72030", older, "A", {"Code": "72030"}), ("72030", recent, "A", {"Code": "72030"})],
+        )
+        assert cache_store.get_short_sale_report_latest_disc_date() == recent
+        cache_store.default_plan = "free"
+        assert cache_store.get_short_sale_report_latest_disc_date() == older
+
+    def test_absent_table_has_no_disc_dates(self, cache_store: CacheStore):
+        assert cache_store.get_short_sale_report_latest_disc_date() is None
+        assert cache_store.get_short_sale_report_disc_dates("2026-12-01", "2026-12-03") == set()
 
 
 class TestGetEarningsInRange:

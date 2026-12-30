@@ -140,8 +140,12 @@ PROBES: dict[str, Probe] = {
     "get_markets_short_ratio": Probe(
         args={"date_from": "{t-30}", "date_to": "{t}"}, allow_plan_restriction=True
     ),
+    # Date-only: one stock can go months without a report, and the tool now
+    # answers from the local table instead of the plan-restricted API.
     "get_markets_short_sale_report": Probe(
-        args={"code": TOYOTA, "disc_date_from": "{t-90}", "disc_date_to": "{t}"},
+        args={"disc_date_from": "{t-7}", "disc_date_to": "{t}"},
+        date_field="DiscDate",
+        fresh_within_days=7,
         allow_plan_restriction=True,
     ),
     "get_markets_breakdown": Probe(

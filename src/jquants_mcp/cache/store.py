@@ -2286,6 +2286,129 @@ class CacheStore:
         except Exception:
             return None
 
+    # ----------------------------------------------------------------
+    # markets_short_sale_report (bulk table, filled from the JPX CSV)
+    # ----------------------------------------------------------------
+
+    def get_short_sale_report_disc_range(self) -> tuple[str, str] | None:
+        """Return ``(MIN, MAX)`` of ``disc_date`` in ``markets_short_sale_report``.
+
+        The table is a bulk table (``BULK_TABLES``): ``_init_tables`` does not
+        create it, so it is absent unless an importer created it. Returns None
+        when the table is absent or empty.
+        """
+        conn = self._ensure_connection()
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(
+                "SELECT MIN(disc_date), MAX(disc_date) FROM markets_short_sale_report"
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if row is None or not row[0] or not row[1]:
+            return None
+        return (str(row[0])[:10], str(row[1])[:10])
+
+    def get_short_sale_report_latest_disc_date(self) -> str | None:
+        """Return the newest ``disc_date`` inside the effective plan's window.
+
+        A plan with a delay (Free) cannot see the newest dates, so the newest
+        date it may read is picked, not the table's MAX. Returns None when the
+        table is absent or has no row in the window.
+        """
+        conn = self._ensure_connection()
+        if conn is None:
+            return None
+        plan_min, plan_max = self._plan_bounds()
+        conds: list[str] = []
+        params: list[str] = []
+        if plan_min:
+            conds.append("disc_date >= ?")
+            params.append(plan_min)
+        if plan_max:
+            conds.append("disc_date <= ?")
+            params.append(plan_max)
+        where = f"WHERE {' AND '.join(conds)}" if conds else ""
+        try:
+            row = conn.execute(
+                f"SELECT MAX(disc_date) FROM markets_short_sale_report {where}", params
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return str(row[0])[:10] if row and row[0] else None
+
+    def get_short_sale_report_disc_dates(self, date_from: str, date_to: str) -> set[str]:
+        """Return the distinct ``disc_date`` values in [date_from, date_to].
+
+        Returns an empty set when the table is absent.
+        """
+        conn = self._ensure_connection()
+        if conn is None:
+            return set()
+        try:
+            rows = conn.execute(
+                "SELECT DISTINCT disc_date FROM markets_short_sale_report "
+                "WHERE disc_date >= ? AND disc_date <= ?",
+                (date_from, date_to),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return set()
+        return {str(row[0])[:10] for row in rows}
+
+    def get_short_sale_report_rows(
+        self,
+        *,
+        code: str | None = None,
+        disc_date_from: str | None = None,
+        disc_date_to: str | None = None,
+        calc_date: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return ``markets_short_sale_report`` rows (API-shaped JSON records).
+
+        Dates are ``YYYY-MM-DD``; ``code`` is the 5-digit code. The plan's date
+        window is applied to ``disc_date`` as in ``get_rows``. ``calc_date``
+        matches the record's ``CalcDate`` field. Returns an empty list when the
+        table is absent.
+
+        Args:
+            code: 5-digit stock code.
+            disc_date_from: First disclosure date (inclusive).
+            disc_date_to: Last disclosure date (inclusive).
+            calc_date: Calculation date (``CalcDate``) to match.
+            limit: Return at most this many rows (the earliest in disclosure
+                date order); None for no limit.
+        """
+        conn = self._ensure_connection()
+        if conn is None:
+            return []
+        key_filter = {"code": code} if code else {}
+        where, params = _build_where_clause(
+            key_filter, self._effective_plan(), "disc_date", disc_date_from, disc_date_to
+        )
+        if calc_date:
+            where += " AND substr(json_extract(data, '$.CalcDate'), 1, 10) = ?"
+            params.append(calc_date)
+        sql = (
+            f"SELECT data FROM markets_short_sale_report WHERE {where} "
+            "ORDER BY disc_date, code, reporter_name"
+        )
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        records = [json.loads(row["data"]) for row in rows]
+        for rec in records:
+            # bulk_fetch_all.py stores every numeric-looking CSV value as a
+            # number; the API returns Code as a string
+            if isinstance(rec.get("Code"), int):
+                rec["Code"] = str(rec["Code"])
+        return records
+
     def get_latest_close_map(
         self,
         as_of_date: str | None = None,

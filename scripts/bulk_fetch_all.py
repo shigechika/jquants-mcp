@@ -24,6 +24,7 @@ import logging
 import sqlite3
 import sys
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 import httpx
@@ -49,6 +50,21 @@ BATCH_SIZE = 5_000
 # Endpoint configuration
 # csv_key_map: [(CSV column name, DB column name), ...]
 # ========================================
+
+
+def _latest_calc_rank(row: dict[str, str]) -> tuple[str, float]:
+    """Rank a short-sale-report CSV row: later CalcDate first, then the larger ratio.
+
+    CalcDate is compared on its date part (a time suffix is ignored); an empty
+    or non-numeric ShrtPosToSO ranks lowest. The same rule as the JPX CSV
+    importer that fills markets_short_sale_report in production.
+    """
+    try:
+        ratio = float(row.get("ShrtPosToSO") or "")
+    except ValueError:
+        ratio = -1.0
+    return (str(row.get("CalcDate") or "")[:10], ratio)
+
 
 ENDPOINTS: dict[str, dict] = {
     "fins_summary": {
@@ -90,6 +106,11 @@ ENDPOINTS: dict[str, dict] = {
         "api_path": "/markets/short-sale-report",
         "table": "markets_short_sale_report",
         "csv_key_map": [("Code", "code"), ("DiscDate", "disc_date"), ("SSName", "reporter_name")],
+        # One key can list several calculation dates in a file; keep the
+        # later CalcDate (on a tie, the larger ratio) instead of whichever CSV
+        # row came last. Rows from earlier imports are still replaced, so a
+        # corrected file overwrites them.
+        "keep_latest_calc": True,
     },
     "breakdown": {
         "api_path": "/markets/breakdown",
@@ -205,8 +226,14 @@ class BulkFetcher:
         table: str,
         csv_key_map: list[tuple[str, str]],
         numeric_columns: list[tuple[str, str]] | None = None,
+        keep_latest_calc: bool = False,
     ) -> int:
-        """Parse CSV text and import rows into SQLite."""
+        """Parse CSV text and import rows into SQLite.
+
+        A key already in the table is replaced. With ``keep_latest_calc``, rows
+        of this file that share a key are first reduced to one, the one ranked
+        highest by ``_latest_calc_rank``, instead of the last one listed.
+        """
         reader = csv.DictReader(io.StringIO(text))
         now = time.time()
         batch: list[tuple] = []
@@ -218,7 +245,17 @@ class BulkFetcher:
         placeholders = ", ".join(["?"] * (len(db_cols) + 2))
         sql = f"INSERT OR REPLACE INTO {table} ({col_names}) VALUES ({placeholders})"
 
-        for row in reader:
+        rows: Iterable[dict[str, str]] = reader
+        if keep_latest_calc:
+            picked: dict[tuple[str, ...], dict[str, str]] = {}
+            for row in reader:
+                key = tuple(str(row.get(csv_col, "")) for csv_col, _ in csv_key_map)
+                prev = picked.get(key)
+                if prev is None or _latest_calc_rank(row) > _latest_calc_rank(prev):
+                    picked[key] = row
+            rows = picked.values()
+
+        for row in rows:
             key_values = [str(row.get(csv_col, "")) for csv_col, _ in csv_key_map]
             num_values: list[float | None] = [
                 (float(v) if (v := row.get(csv_col, "")) else None) for csv_col, _ in num_cols
@@ -284,7 +321,14 @@ class BulkFetcher:
 
                 # Download the CSV and import it.
                 text = self._download_csv(download_url)
-                rows = self._import_csv_text(text, conn, table, csv_key_map, numeric_columns)
+                rows = self._import_csv_text(
+                    text,
+                    conn,
+                    table,
+                    csv_key_map,
+                    numeric_columns,
+                    keep_latest_calc=config.get("keep_latest_calc", False),
+                )
                 total_rows += rows
                 logger.info(
                     "  [%d/%d] %s -> %d rows (%.1f KB)",

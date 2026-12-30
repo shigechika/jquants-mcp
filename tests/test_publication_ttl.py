@@ -146,6 +146,12 @@ class _Cache:
     def previous_business_day(self, day):
         return "2026-10-12"
 
+    def expected_trading_days(self, date_from, date_to):
+        return [date_to]
+
+    def get_short_sale_report_disc_range(self):
+        return None
+
 
 class _Client:
     async def get_all_pages(self, endpoint, params):

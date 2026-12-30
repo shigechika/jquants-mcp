@@ -49,9 +49,13 @@ uv run python scripts/bulk_fetch_all.py --endpoints margin_interest --from 20240
 uv run python scripts/bulk_fetch_all.py --endpoints short_ratio --from 20240101
 ```
 
-> **Note:** `markets_short_sale_report` currently has no incremental
-> Tier 1 cache (PR D pending). daily_fetch seeds today's data only.
-> Historical short-sale-report data is not backfilled by default.
+> **Note:** daily_fetch does not fill `markets_short_sale_report`; it
+> seeds today's response-cache entry only. The table is filled by an
+> external importer (for example from the JPX short-position CSV) or by
+> `bulk_fetch_all.py --endpoints short_sale_report`.
+> `get_markets_short_sale_report` answers bounded disclosure-date ranges
+> from the table when it covers them, and falls back to the table
+> (`partial: true`) when the API fails.
 
 #### 3. Verify each newly unlocked tool
 
@@ -62,7 +66,7 @@ Run these MCP tool calls the day of upgrade (substitute today's date):
 | `get_indices_bars_daily` | `code="0000", date_from="2026-05-01"` | ≥ 15 rows, OHLC fields non-null (Tier 2 — API call; not populated by daily_fetch) |
 | `get_markets_margin_interest` | `date="<today>", detail=True` | count > 3000 |
 | `get_markets_margin_alert` | `date="<today>"` | count ≥ 0 (may be 0 on non-alert days) |
-| `get_markets_short_sale_report` | `date="<today>"` | count > 0 |
+| `get_markets_short_sale_report` | `disc_date="<today>"` | count > 0 |
 | `get_markets_short_ratio` | `date="<today>"` | count > 3000 |
 | `get_derivatives_bars_daily_futures` | `date="<today>"` | count > 0 |
 | `get_sector_briefing` | `sector_type="s33"` | `margin_ratio_median` non-null on ≥ 1 sector |
@@ -105,7 +109,7 @@ changes needed.
 |---|---|---|
 | `get_indices_bars_daily` is Tier 2 only; first cold fetch is slow on Cloud Run | `get_indices_bars_daily` | Pre-warm by calling once after daily_fetch; subsequent calls hit Tier 2 cache |
 | `date_field="PubDate"` may not match stored JSON field (`AppDate`) | `get_markets_margin_alert` | Use `date_from` / `date_to` filters (code+date path always works) |
-| `get_markets_short_sale_report` has no incremental Tier 1 | `get_markets_short_sale_report` | Query by recent date range; historical data requires bulk re-fetch |
+| `markets_short_sale_report` is not filled by daily_fetch | `get_markets_short_sale_report` | Fill the table with an external importer or `bulk_fetch_all.py`; ranges it does not cover go to the API |
 
 ---
 

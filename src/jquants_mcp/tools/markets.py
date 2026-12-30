@@ -257,6 +257,16 @@ def register(
         Pair with get_equities_earnings_calendar for 決算またぎ空売り残 / 踏み上げリスク screening.
         For sector-level short ratios (業種別空売り比率), use get_markets_short_ratio instead.
 
+        Answered from the local cache (source="cache") when it holds every
+        business day of a bounded disclosure date range; otherwise from the
+        API. The cache keeps one report per reporter, stock and disclosure
+        date (the latest calculation date); such answers carry
+        collapsed="latest_calc_per_reporter" and a note. A cached answer holds at most
+        10,000 rows; truncated=true means it was cut there (narrow the range or
+        give a code). partial=true: rows may be missing (the API failed and the
+        cached rows were returned instead, or the answer was truncated). When the
+        API fails for a range outside the cached dates, the API error is returned.
+
         [Supported plans] Standard / Premium
 
         Args:
@@ -266,33 +276,28 @@ def register(
             disc_date_to: End disclosure date for range query
             calc_date: Calculation date (YYYYMMDD or YYYY-MM-DD)
         """
-        # short_sale_report stays on Tier 2 (multiple reporter records per code+date)
+        errors = collect_errors(
+            validate_code(code),
+            validate_date(disc_date, "disc_date"),
+            validate_date(disc_date_from, "disc_date_from"),
+            validate_date(disc_date_to, "disc_date_to"),
+            validate_date(calc_date, "calc_date"),
+        )
+        if errors:
+            return make_validation_error_response(errors)
+
         client: JQuantsClient = await get_client()
         cache: CacheStore = get_cache()
 
-        params = {
-            "code": code,
-            "disc_date": disc_date,
-            "disc_date_from": disc_date_from,
-            "disc_date_to": disc_date_to,
-            "calc_date": calc_date,
-        }
-        cache_key = make_cache_key("/markets/short-sale-report", params)
-        cached = cache.get_response(cache_key)
-        if cached is not None:
-            return cached
-
-        try:
-            data = await client.get_all_pages("/markets/short-sale-report", params)
-            result = {"count": len(data), "data": data}
-            if _short_sale_query_is_historical(params):
-                ttl = TTL_24H  # bounded in the past: a new delivery cannot change it
-            else:
-                ttl = _publication_ttl(cache, "/markets/short-sale-report", data)
-            cache.put_response(cache_key, result, ttl_seconds=ttl)
-            return result
-        except TOOL_API_ERRORS as e:
-            return format_api_error(e)
+        return await _get_short_sale_report(
+            client,
+            cache,
+            code=code,
+            disc_date=disc_date,
+            disc_date_from=disc_date_from,
+            disc_date_to=disc_date_to,
+            calc_date=calc_date,
+        )
 
     @mcp.tool(annotations=READ_ONLY_API)
     async def get_markets_breakdown(
@@ -575,6 +580,234 @@ def _get_latest_tier1_snapshot(
     return cache.get_rows(
         table, key_filter={}, date_column=date_col, date_from=latest, date_to=latest
     )
+
+
+# ------------------------------------------------------------------
+# Short sale report: bulk table markets_short_sale_report
+# ------------------------------------------------------------------
+#
+# The J-Quants endpoint returns 403 on the current plan since 2026-03-12, so the
+# table is filled from the JPX CSV by an external importer (the publisher's
+# import_csv_to_cache.py). Its rows are the API's records, keyed by
+# (code, disc_date, reporter_name), and each disclosure date is imported whole.
+
+_SHORT_SALE_ENDPOINT = "/markets/short-sale-report"
+
+#: Most rows one table answer returns. The table holds about 550 reports per
+#: disclosure date, so this is roughly a month of every stock's reports.
+_SHORT_SALE_TABLE_MAX_ROWS = 10_000
+
+#: Marks a table answer: the importer keeps one report per (disc_date, code,
+#: reporter_name), the one with the latest CalcDate. Reports of earlier
+#: calculation dates disclosed on the same day (bulk back-disclosures) are not
+#: in the table, so a table answer is not the full API set. bulk_fetch_all.py
+#: applies the same rule (later CalcDate, then the larger ratio).
+_SHORT_SALE_COLLAPSED = "latest_calc_per_reporter"
+_SHORT_SALE_COLLAPSED_NOTE = (
+    "From the local cache: one report per reporter, stock and disclosure date "
+    "(the latest calculation date). Earlier calculation dates disclosed on the "
+    "same day are not included."
+)
+
+
+async def _get_short_sale_report(
+    client: JQuantsClient,
+    cache: CacheStore,
+    *,
+    code: str | None,
+    disc_date: str | None,
+    disc_date_from: str | None,
+    disc_date_to: str | None,
+    calc_date: str | None,
+) -> dict[str, Any]:
+    """Answer a short-sale-report query from the table, the response cache or the API.
+
+    1. A bounded disclosure date range that the table covers (see
+       ``_short_sale_table_covers``) is answered from the table alone.
+    2. Otherwise the response cache, then the API, as before.
+    3. When the API fails (plan restriction, rate limit, API error), the
+       table's matching rows are returned with ``partial: True``. With no
+       rows the API error is returned as before.
+
+    Table answers are not written to the response cache.
+    """
+    params = {
+        "code": code,
+        "disc_date": disc_date,
+        "disc_date_from": disc_date_from,
+        "disc_date_to": disc_date_to,
+        "calc_date": calc_date,
+    }
+    query = _short_sale_table_query(code, disc_date, disc_date_from, disc_date_to, calc_date)
+    if _short_sale_table_covers(cache, query):
+        span = cache.get_short_sale_report_disc_range()
+        if span is not None:
+            return _short_sale_table_answer(cache, query, span)
+
+    cache_key = make_cache_key(_SHORT_SALE_ENDPOINT, params)
+    cached = cache.get_response(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        data = await client.get_all_pages(_SHORT_SALE_ENDPOINT, params)
+    except RateLimitError as e:
+        # A rate limit that outlasted the client's retries: serve the table,
+        # otherwise let the error surface as before
+        fallback = _short_sale_table_fallback(cache, query, e)
+        if fallback is not None:
+            return fallback
+        raise
+    except TOOL_API_ERRORS as e:
+        # Only an upstream failure (plan restriction, API error) falls back;
+        # key and access errors surface as before
+        if isinstance(e, APIError):
+            fallback = _short_sale_table_fallback(cache, query, e)
+            if fallback is not None:
+                return fallback
+        return format_api_error(e)
+
+    result = {"count": len(data), "data": data}
+    if _short_sale_query_is_historical(params):
+        ttl = TTL_24H  # bounded in the past: a new delivery cannot change it
+    else:
+        ttl = _publication_ttl(cache, _SHORT_SALE_ENDPOINT, data)
+    cache.put_response(cache_key, result, ttl_seconds=ttl)
+    return result
+
+
+def _short_sale_table_query(
+    code: str | None,
+    disc_date: str | None,
+    disc_date_from: str | None,
+    disc_date_to: str | None,
+    calc_date: str | None,
+) -> dict[str, str | None]:
+    """Turn the tool's filters into ``CacheStore.get_short_sale_report_rows`` arguments.
+
+    The table stores 5-digit codes and ``YYYY-MM-DD`` dates. ``disc_date`` and
+    the range are combined as AND. A position is disclosed on or after its
+    calculation date, so ``calc_date`` also bounds the disclosure dates from
+    below (which lets the lookup use the ``disc_date`` index).
+    """
+    lowers = [d for d in (_iso(disc_date), _iso(disc_date_from), _iso(calc_date)) if d]
+    uppers = [d for d in (_iso(disc_date), _iso(disc_date_to)) if d]
+    return {
+        "code": code + "0" if code and len(code) == 4 else code,
+        "disc_date_from": max(lowers) if lowers else None,
+        "disc_date_to": min(uppers) if uppers else None,
+        "calc_date": _iso(calc_date),
+    }
+
+
+def _short_sale_table_covers(cache: CacheStore, query: dict[str, str | None]) -> bool:
+    """True when the table alone answers ``query`` completely.
+
+    The importer writes each disclosure date whole, and JPX discloses reports
+    on every business day, so a range is covered when the table holds rows on
+    every business day in it (``CacheStore.expected_trading_days``: the plan's
+    window bounds an open lower side, and the range ends at today). A day
+    missing from the table, such as an import that skipped a file, leaves the
+    range unproven.
+
+    Not covered:
+
+    - a range without an upper bound: disclosures newer than the last import
+      may exist;
+    - a range without a lower bound on a plan without a retention floor;
+    - a ``calc_date`` filter: the importer keeps one row per
+      (code, disc_date, reporter_name), the one with the latest ``CalcDate``,
+      so earlier calculation dates reported on the same day can be missing.
+    """
+    if query["calc_date"]:
+        return False
+    lo, hi = query["disc_date_from"], query["disc_date_to"]
+    if not hi:
+        return False
+    if lo and lo > hi:
+        # disc_date outside disc_date_from..disc_date_to: there is no range to
+        # prove, and the API decides what such a query means
+        return False
+    expected = cache.expected_trading_days(lo, hi)
+    if expected is None:
+        return False
+    if cache.get_short_sale_report_disc_range() is None:
+        return False  # no table, or an empty one
+    if not expected:
+        return True  # no business day in the range: nothing can be disclosed
+    present = cache.get_short_sale_report_disc_dates(expected[0], expected[-1])
+    return set(expected) <= present
+
+
+def _short_sale_table_fallback(
+    cache: CacheStore, query: dict[str, str | None], error: Exception
+) -> dict[str, Any] | None:
+    """Table rows for ``query`` after an API failure, or None to surface the error.
+
+    None when the table is absent or empty, when the requested disclosure
+    range lies outside the table's span (or is inverted: ``disc_date`` outside
+    ``disc_date_from``..``disc_date_to``), so the API error surfaces as before.
+    Otherwise the matching rows are returned, possibly none (a stock without
+    reports in the span), flagged ``partial`` because nothing proves them
+    complete. A query without filters gets the newest disclosure date's rows,
+    like the response-cache entry the importer writes for it.
+    """
+    if not any(query.values()):
+        # The newest date the plan may read: a delayed plan (Free) cannot see
+        # the table's MAX, and picking it would return nothing. None also
+        # covers an absent or empty table.
+        latest = cache.get_short_sale_report_latest_disc_date()
+        if latest is None:
+            return None
+        query = {**query, "disc_date_from": latest, "disc_date_to": latest}
+        span = (latest, latest)
+    else:
+        span = cache.get_short_sale_report_disc_range()
+        if span is None:
+            return None
+        lo, hi = query["disc_date_from"], query["disc_date_to"]
+        if (lo and hi and lo > hi) or (lo and lo > span[1]) or (hi and hi < span[0]):
+            return None
+    result = _short_sale_table_answer(cache, query, span)
+    logger.info(
+        "%s failed (%s), returning cached markets_short_sale_report (%d rows)",
+        _SHORT_SALE_ENDPOINT,
+        type(error).__name__,
+        result["count"],
+    )
+    result["partial"] = True
+    return result
+
+
+def _short_sale_table_answer(
+    cache: CacheStore, query: dict[str, str | None], span: tuple[str, str]
+) -> dict[str, Any]:
+    """Read ``query`` from the table, bounded in size.
+
+    Without a code, an open side of the disclosure range is clamped to the
+    table's span, and every answer is capped at ``_SHORT_SALE_TABLE_MAX_ROWS``
+    rows (the earliest in disclosure date order). A capped answer carries
+    ``truncated: True`` and ``partial: True``; narrow the range or give a code
+    to get the rest. Every answer carries ``collapsed`` and ``note``: the
+    table holds the latest calculation per reporter, stock and disclosure
+    date, not every report the API lists.
+    """
+    if not query["code"]:
+        query = {
+            **query,
+            "disc_date_from": query["disc_date_from"] or span[0],
+            "disc_date_to": query["disc_date_to"] or span[1],
+        }
+    rows = cache.get_short_sale_report_rows(**query, limit=_SHORT_SALE_TABLE_MAX_ROWS + 1)
+    result: dict[str, Any] = {
+        "source": "cache",
+        "collapsed": _SHORT_SALE_COLLAPSED,
+        "note": _SHORT_SALE_COLLAPSED_NOTE,
+    }
+    if len(rows) > _SHORT_SALE_TABLE_MAX_ROWS:
+        rows = rows[:_SHORT_SALE_TABLE_MAX_ROWS]
+        result.update(truncated=True, partial=True)
+    return {"count": len(rows), "data": rows, **result}
 
 
 def _short_sale_query_is_historical(params: dict[str, Any]) -> bool:
