@@ -257,6 +257,11 @@ def register(
         Pair with get_equities_earnings_calendar for 決算またぎ空売り残 / 踏み上げリスク screening.
         For sector-level short ratios (業種別空売り比率), use get_markets_short_ratio instead.
 
+        Answered from the local cache (source="cache") when it holds every
+        disclosure date asked for (a bounded disclosure date range); otherwise
+        from the API. partial=true: the API failed and the cached rows were
+        returned instead, which may miss rows.
+
         [Supported plans] Standard / Premium
 
         Args:
@@ -266,33 +271,28 @@ def register(
             disc_date_to: End disclosure date for range query
             calc_date: Calculation date (YYYYMMDD or YYYY-MM-DD)
         """
-        # short_sale_report stays on Tier 2 (multiple reporter records per code+date)
+        errors = collect_errors(
+            validate_code(code),
+            validate_date(disc_date, "disc_date"),
+            validate_date(disc_date_from, "disc_date_from"),
+            validate_date(disc_date_to, "disc_date_to"),
+            validate_date(calc_date, "calc_date"),
+        )
+        if errors:
+            return make_validation_error_response(errors)
+
         client: JQuantsClient = await get_client()
         cache: CacheStore = get_cache()
 
-        params = {
-            "code": code,
-            "disc_date": disc_date,
-            "disc_date_from": disc_date_from,
-            "disc_date_to": disc_date_to,
-            "calc_date": calc_date,
-        }
-        cache_key = make_cache_key("/markets/short-sale-report", params)
-        cached = cache.get_response(cache_key)
-        if cached is not None:
-            return cached
-
-        try:
-            data = await client.get_all_pages("/markets/short-sale-report", params)
-            result = {"count": len(data), "data": data}
-            if _short_sale_query_is_historical(params):
-                ttl = TTL_24H  # bounded in the past: a new delivery cannot change it
-            else:
-                ttl = _publication_ttl(cache, "/markets/short-sale-report", data)
-            cache.put_response(cache_key, result, ttl_seconds=ttl)
-            return result
-        except TOOL_API_ERRORS as e:
-            return format_api_error(e)
+        return await _get_short_sale_report(
+            client,
+            cache,
+            code=code,
+            disc_date=disc_date,
+            disc_date_from=disc_date_from,
+            disc_date_to=disc_date_to,
+            calc_date=calc_date,
+        )
 
     @mcp.tool(annotations=READ_ONLY_API)
     async def get_markets_breakdown(
@@ -575,6 +575,162 @@ def _get_latest_tier1_snapshot(
     return cache.get_rows(
         table, key_filter={}, date_column=date_col, date_from=latest, date_to=latest
     )
+
+
+# ------------------------------------------------------------------
+# Short sale report: bulk table markets_short_sale_report
+# ------------------------------------------------------------------
+#
+# The J-Quants endpoint returns 403 on the current plan since 2026-03-12, so the
+# table is filled from the JPX CSV by an external importer (the publisher's
+# import_csv_to_cache.py). Its rows are the API's records, keyed by
+# (code, disc_date, reporter_name), and each disclosure date is imported whole.
+
+_SHORT_SALE_ENDPOINT = "/markets/short-sale-report"
+
+
+async def _get_short_sale_report(
+    client: JQuantsClient,
+    cache: CacheStore,
+    *,
+    code: str | None,
+    disc_date: str | None,
+    disc_date_from: str | None,
+    disc_date_to: str | None,
+    calc_date: str | None,
+) -> dict[str, Any]:
+    """Answer a short-sale-report query from the table, the response cache or the API.
+
+    1. A bounded disclosure date range that the table covers (see
+       ``_short_sale_table_covers``) is answered from the table alone.
+    2. Otherwise the response cache, then the API, as before.
+    3. When the API fails (plan restriction, rate limit, API error), the
+       table's matching rows are returned with ``partial: True``. With no
+       rows the API error is returned as before.
+
+    Table answers are not written to the response cache.
+    """
+    params = {
+        "code": code,
+        "disc_date": disc_date,
+        "disc_date_from": disc_date_from,
+        "disc_date_to": disc_date_to,
+        "calc_date": calc_date,
+    }
+    query = _short_sale_table_query(code, disc_date, disc_date_from, disc_date_to, calc_date)
+    if _short_sale_table_covers(cache, query):
+        rows = cache.get_short_sale_report_rows(**query)
+        return {"count": len(rows), "data": rows, "source": "cache"}
+
+    cache_key = make_cache_key(_SHORT_SALE_ENDPOINT, params)
+    cached = cache.get_response(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        data = await client.get_all_pages(_SHORT_SALE_ENDPOINT, params)
+    except RateLimitError as e:
+        # A rate limit that outlasted the client's retries: serve the table,
+        # otherwise let the error surface as before
+        fallback = _short_sale_table_fallback(cache, query, e)
+        if fallback is not None:
+            return fallback
+        raise
+    except TOOL_API_ERRORS as e:
+        # Only an upstream failure (plan restriction, API error) falls back;
+        # key and access errors surface as before
+        if isinstance(e, APIError):
+            fallback = _short_sale_table_fallback(cache, query, e)
+            if fallback is not None:
+                return fallback
+        return format_api_error(e)
+
+    result = {"count": len(data), "data": data}
+    if _short_sale_query_is_historical(params):
+        ttl = TTL_24H  # bounded in the past: a new delivery cannot change it
+    else:
+        ttl = _publication_ttl(cache, _SHORT_SALE_ENDPOINT, data)
+    cache.put_response(cache_key, result, ttl_seconds=ttl)
+    return result
+
+
+def _short_sale_table_query(
+    code: str | None,
+    disc_date: str | None,
+    disc_date_from: str | None,
+    disc_date_to: str | None,
+    calc_date: str | None,
+) -> dict[str, str | None]:
+    """Turn the tool's filters into ``CacheStore.get_short_sale_report_rows`` arguments.
+
+    The table stores 5-digit codes and ``YYYY-MM-DD`` dates. ``disc_date`` and
+    the range are combined as AND. A position is disclosed on or after its
+    calculation date, so ``calc_date`` also bounds the disclosure dates from
+    below (which lets the lookup use the ``disc_date`` index).
+    """
+    lowers = [d for d in (_iso(disc_date), _iso(disc_date_from), _iso(calc_date)) if d]
+    uppers = [d for d in (_iso(disc_date), _iso(disc_date_to)) if d]
+    return {
+        "code": code + "0" if code and len(code) == 4 else code,
+        "disc_date_from": max(lowers) if lowers else None,
+        "disc_date_to": min(uppers) if uppers else None,
+        "calc_date": _iso(calc_date),
+    }
+
+
+def _short_sale_table_covers(cache: CacheStore, query: dict[str, str | None]) -> bool:
+    """True when the table alone answers ``query`` completely.
+
+    The importer writes each disclosure date whole, so every date between the
+    table's first and last disclosure date is complete. A query is covered
+    when its disclosure date range is bounded on both sides (the lower side by
+    the plan's window when not given) and lies within that span.
+
+    Not covered:
+
+    - an open-ended range: disclosures newer than the last import may exist;
+    - a ``calc_date`` filter: the importer keeps one row per
+      (code, disc_date, reporter_name), the one with the latest ``CalcDate``,
+      so earlier calculation dates reported on the same day can be missing.
+    """
+    if query["calc_date"]:
+        return False
+    lo, hi = query["disc_date_from"], query["disc_date_to"]
+    if not hi:
+        return False
+    plan_min, _ = cache.plan_bounds()
+    if plan_min and (lo is None or lo < plan_min):
+        lo = plan_min
+    if lo is None:
+        return False
+    span = cache.get_short_sale_report_disc_range()
+    return span is not None and span[0] <= lo and hi <= span[1]
+
+
+def _short_sale_table_fallback(
+    cache: CacheStore, query: dict[str, str | None], error: Exception
+) -> dict[str, Any] | None:
+    """Table rows for ``query`` after an API failure, or None when there are none.
+
+    A query without filters gets the newest disclosure date's rows, like the
+    response-cache entry the importer writes for it.
+    """
+    if any(query.values()):
+        rows = cache.get_short_sale_report_rows(**query)
+    else:
+        span = cache.get_short_sale_report_disc_range()
+        if span is None:
+            return None
+        rows = cache.get_short_sale_report_rows(disc_date_from=span[1], disc_date_to=span[1])
+    if not rows:
+        return None
+    logger.info(
+        "%s failed (%s), returning cached markets_short_sale_report (%d rows)",
+        _SHORT_SALE_ENDPOINT,
+        type(error).__name__,
+        len(rows),
+    )
+    return {"count": len(rows), "data": rows, "source": "cache", "partial": True}
 
 
 def _short_sale_query_is_historical(params: dict[str, Any]) -> bool:

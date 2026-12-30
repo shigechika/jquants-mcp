@@ -2286,6 +2286,71 @@ class CacheStore:
         except Exception:
             return None
 
+    # ----------------------------------------------------------------
+    # markets_short_sale_report (bulk table, filled from the JPX CSV)
+    # ----------------------------------------------------------------
+
+    def get_short_sale_report_disc_range(self) -> tuple[str, str] | None:
+        """Return ``(MIN, MAX)`` of ``disc_date`` in ``markets_short_sale_report``.
+
+        The table is a bulk table (``BULK_TABLES``): ``_init_tables`` does not
+        create it, so it is absent unless an importer created it. Returns None
+        when the table is absent or empty.
+        """
+        conn = self._ensure_connection()
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(
+                "SELECT MIN(disc_date), MAX(disc_date) FROM markets_short_sale_report"
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if row is None or not row[0] or not row[1]:
+            return None
+        return (str(row[0])[:10], str(row[1])[:10])
+
+    def get_short_sale_report_rows(
+        self,
+        *,
+        code: str | None = None,
+        disc_date_from: str | None = None,
+        disc_date_to: str | None = None,
+        calc_date: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return ``markets_short_sale_report`` rows (API-shaped JSON records).
+
+        Dates are ``YYYY-MM-DD``; ``code`` is the 5-digit code. The plan's date
+        window is applied to ``disc_date`` as in ``get_rows``. ``calc_date``
+        matches the record's ``CalcDate`` field. Returns an empty list when the
+        table is absent.
+
+        Args:
+            code: 5-digit stock code.
+            disc_date_from: First disclosure date (inclusive).
+            disc_date_to: Last disclosure date (inclusive).
+            calc_date: Calculation date (``CalcDate``) to match.
+        """
+        conn = self._ensure_connection()
+        if conn is None:
+            return []
+        key_filter = {"code": code} if code else {}
+        where, params = _build_where_clause(
+            key_filter, self._effective_plan(), "disc_date", disc_date_from, disc_date_to
+        )
+        if calc_date:
+            where += " AND substr(json_extract(data, '$.CalcDate'), 1, 10) = ?"
+            params.append(calc_date)
+        sql = (
+            f"SELECT data FROM markets_short_sale_report WHERE {where} "
+            "ORDER BY disc_date, code, reporter_name"
+        )
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [json.loads(row["data"]) for row in rows]
+
     def get_latest_close_map(
         self,
         as_of_date: str | None = None,

@@ -252,6 +252,11 @@ FINS_INDEX_DDL: tuple[str, ...] = (
 # the index keys substr(disc_date, 1, 10) — the query MUST filter on the same
 # expression for the index to be used. code is the 2nd index column so the
 # ORDER BY date, code is served without a separate sort.
+#
+# idx_mssr_disc_date serves markets_short_sale_report (PK = (code, disc_date,
+# reporter_name)): the MIN/MAX(disc_date) coverage check and the date-only
+# queries of get_markets_short_sale_report. The table is a bulk table that the
+# server never creates, so the index is skipped until an importer creates it.
 CROSS_SECTION_INDEX_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_mmi_date ON markets_margin_interest(date)",
     "CREATE INDEX IF NOT EXISTS idx_mma_date ON markets_margin_alert(date)",
@@ -259,6 +264,7 @@ CROSS_SECTION_INDEX_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_mbd_date ON markets_breakdown(date)",
     "CREATE INDEX IF NOT EXISTS idx_eec_date ON equities_earnings_calendar(date)",
     "CREATE INDEX IF NOT EXISTS idx_fs_disc_date ON fins_summary(substr(disc_date, 1, 10), code)",
+    "CREATE INDEX IF NOT EXISTS idx_mssr_disc_date ON markets_short_sale_report(disc_date)",
 )
 
 
