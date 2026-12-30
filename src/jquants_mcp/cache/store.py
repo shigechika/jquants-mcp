@@ -2335,6 +2335,7 @@ class CacheStore:
         disc_date_from: str | None = None,
         disc_date_to: str | None = None,
         calc_date: str | None = None,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
         """Return ``markets_short_sale_report`` rows (API-shaped JSON records).
 
@@ -2348,6 +2349,8 @@ class CacheStore:
             disc_date_from: First disclosure date (inclusive).
             disc_date_to: Last disclosure date (inclusive).
             calc_date: Calculation date (``CalcDate``) to match.
+            limit: Return at most this many rows (the earliest in disclosure
+                date order); None for no limit.
         """
         conn = self._ensure_connection()
         if conn is None:
@@ -2363,6 +2366,9 @@ class CacheStore:
             f"SELECT data FROM markets_short_sale_report WHERE {where} "
             "ORDER BY disc_date, code, reporter_name"
         )
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
         try:
             rows = conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError:

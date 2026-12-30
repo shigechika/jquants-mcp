@@ -260,8 +260,10 @@ def register(
         Answered from the local cache (source="cache") when it holds every
         business day of a bounded disclosure date range; otherwise from the
         API. The cache keeps one report per reporter, stock and disclosure
-        date (the latest calculation date). partial=true: the API failed and
-        the cached rows were returned instead, which may miss rows.
+        date (the latest calculation date). A cached answer holds at most
+        10,000 rows; truncated=true means it was cut there (narrow the range or
+        give a code). partial=true: rows may be missing (the API failed and the
+        cached rows were returned instead, or the answer was truncated).
 
         [Supported plans] Standard / Premium
 
@@ -589,6 +591,10 @@ def _get_latest_tier1_snapshot(
 
 _SHORT_SALE_ENDPOINT = "/markets/short-sale-report"
 
+#: Most rows one table answer returns. The table holds about 550 reports per
+#: disclosure date, so this is roughly a month of every stock's reports.
+_SHORT_SALE_TABLE_MAX_ROWS = 10_000
+
 
 async def _get_short_sale_report(
     client: JQuantsClient,
@@ -620,8 +626,9 @@ async def _get_short_sale_report(
     }
     query = _short_sale_table_query(code, disc_date, disc_date_from, disc_date_to, calc_date)
     if _short_sale_table_covers(cache, query):
-        rows = cache.get_short_sale_report_rows(**query)
-        return {"count": len(rows), "data": rows, "source": "cache"}
+        span = cache.get_short_sale_report_disc_range()
+        if span is not None:
+            return _short_sale_table_answer(cache, query, span)
 
     cache_key = make_cache_key(_SHORT_SALE_ENDPOINT, params)
     cached = cache.get_response(cache_key)
@@ -703,6 +710,10 @@ def _short_sale_table_covers(cache: CacheStore, query: dict[str, str | None]) ->
     lo, hi = query["disc_date_from"], query["disc_date_to"]
     if not hi:
         return False
+    if lo and lo > hi:
+        # disc_date outside disc_date_from..disc_date_to: there is no range to
+        # prove, and the API decides what such a query means
+        return False
     expected = cache.expected_trading_days(lo, hi)
     if expected is None:
         return False
@@ -717,28 +728,58 @@ def _short_sale_table_covers(cache: CacheStore, query: dict[str, str | None]) ->
 def _short_sale_table_fallback(
     cache: CacheStore, query: dict[str, str | None], error: Exception
 ) -> dict[str, Any] | None:
-    """Table rows for ``query`` after an API failure, or None without table data.
+    """Table rows for ``query`` after an API failure, or None to surface the error.
 
-    None only when the table is absent or empty, so the API error surfaces as
-    before. Otherwise the matching rows are returned, possibly none (a stock
-    without reports), flagged ``partial`` because nothing proves them complete.
-    A query without filters gets the newest disclosure date's rows, like the
-    response-cache entry the importer writes for it.
+    None when the table is absent or empty, when the requested disclosure
+    range lies outside the table's span (or is inverted: ``disc_date`` outside
+    ``disc_date_from``..``disc_date_to``), so the API error surfaces as before.
+    Otherwise the matching rows are returned, possibly none (a stock without
+    reports in the span), flagged ``partial`` because nothing proves them
+    complete. A query without filters gets the newest disclosure date's rows,
+    like the response-cache entry the importer writes for it.
     """
     span = cache.get_short_sale_report_disc_range()
     if span is None:
         return None
-    if any(query.values()):
-        rows = cache.get_short_sale_report_rows(**query)
-    else:
-        rows = cache.get_short_sale_report_rows(disc_date_from=span[1], disc_date_to=span[1])
+    lo, hi = query["disc_date_from"], query["disc_date_to"]
+    if (lo and hi and lo > hi) or (lo and lo > span[1]) or (hi and hi < span[0]):
+        return None
+    if not any(query.values()):
+        query = {**query, "disc_date_from": span[1], "disc_date_to": span[1]}
+    result = _short_sale_table_answer(cache, query, span)
     logger.info(
         "%s failed (%s), returning cached markets_short_sale_report (%d rows)",
         _SHORT_SALE_ENDPOINT,
         type(error).__name__,
-        len(rows),
+        result["count"],
     )
-    return {"count": len(rows), "data": rows, "source": "cache", "partial": True}
+    result["partial"] = True
+    return result
+
+
+def _short_sale_table_answer(
+    cache: CacheStore, query: dict[str, str | None], span: tuple[str, str]
+) -> dict[str, Any]:
+    """Read ``query`` from the table, bounded in size.
+
+    Without a code, an open side of the disclosure range is clamped to the
+    table's span, and every answer is capped at ``_SHORT_SALE_TABLE_MAX_ROWS``
+    rows (the earliest in disclosure date order). A capped answer carries
+    ``truncated: True`` and ``partial: True``; narrow the range or give a code
+    to get the rest.
+    """
+    if not query["code"]:
+        query = {
+            **query,
+            "disc_date_from": query["disc_date_from"] or span[0],
+            "disc_date_to": query["disc_date_to"] or span[1],
+        }
+    rows = cache.get_short_sale_report_rows(**query, limit=_SHORT_SALE_TABLE_MAX_ROWS + 1)
+    result: dict[str, Any] = {"source": "cache"}
+    if len(rows) > _SHORT_SALE_TABLE_MAX_ROWS:
+        rows = rows[:_SHORT_SALE_TABLE_MAX_ROWS]
+        result.update(truncated=True, partial=True)
+    return {"count": len(rows), "data": rows, **result}
 
 
 def _short_sale_query_is_historical(params: dict[str, Any]) -> bool:
