@@ -5,6 +5,13 @@ For entries prior to the introduction of release-please (up to v0.3.0, released 
 
 ---
 
+## [1.11.0](https://github.com/shigechika/jquants-mcp/compare/v1.10.0...v1.11.0) (2026-12-30)
+
+
+### Features
+
+* **markets:** answer short-sale-report queries from the local table ([#682](https://github.com/shigechika/jquants-mcp/issues/682)) ([c21c754](https://github.com/shigechika/jquants-mcp/commit/c21c754290f2f25ea84e1b4e1a9b7ac772e56bd7))
+
 ## [1.10.0](https://github.com/shigechika/jquants-mcp/compare/v1.9.0...v1.10.0) (2026-11-26)
 
 
