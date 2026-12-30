@@ -50,6 +50,18 @@ BATCH_SIZE = 5_000
 # csv_key_map: [(CSV column name, DB column name), ...]
 # ========================================
 
+# Upsert for markets_short_sale_report: replace the stored row only when the
+# incoming one has a later CalcDate, or the same CalcDate and a larger
+# ShrtPosToSO (an empty ratio ranks lowest).
+_NEWER_SHORT_SALE_REPORT = (
+    "ON CONFLICT(code, disc_date, reporter_name) DO UPDATE SET "
+    "data = excluded.data, fetched_at = excluded.fetched_at "
+    "WHERE (COALESCE(json_extract(excluded.data, '$.CalcDate'), ''), "
+    "COALESCE(NULLIF(json_extract(excluded.data, '$.ShrtPosToSO'), ''), -1.0)) > "
+    "(COALESCE(json_extract(markets_short_sale_report.data, '$.CalcDate'), ''), "
+    "COALESCE(NULLIF(json_extract(markets_short_sale_report.data, '$.ShrtPosToSO'), ''), -1.0))"
+)
+
 ENDPOINTS: dict[str, dict] = {
     "fins_summary": {
         "api_path": "/fins/summary",
@@ -90,6 +102,10 @@ ENDPOINTS: dict[str, dict] = {
         "api_path": "/markets/short-sale-report",
         "table": "markets_short_sale_report",
         "csv_key_map": [("Code", "code"), ("DiscDate", "disc_date"), ("SSName", "reporter_name")],
+        # One key can list several calculation dates; keep the later CalcDate
+        # (on a tie, the larger ratio) instead of whichever CSV row came last,
+        # the same rule as the JPX CSV importer that fills this table.
+        "on_conflict": _NEWER_SHORT_SALE_REPORT,
     },
     "breakdown": {
         "api_path": "/markets/breakdown",
@@ -205,8 +221,13 @@ class BulkFetcher:
         table: str,
         csv_key_map: list[tuple[str, str]],
         numeric_columns: list[tuple[str, str]] | None = None,
+        on_conflict: str | None = None,
     ) -> int:
-        """Parse CSV text and import rows into SQLite."""
+        """Parse CSV text and import rows into SQLite.
+
+        A key that is already present is replaced, unless ``on_conflict`` gives
+        an ``ON CONFLICT ...`` clause that decides which row to keep.
+        """
         reader = csv.DictReader(io.StringIO(text))
         now = time.time()
         batch: list[tuple] = []
@@ -216,7 +237,10 @@ class BulkFetcher:
         db_cols = [db_col for _, db_col in csv_key_map] + [db_col for _, db_col in num_cols]
         col_names = ", ".join(db_cols) + ", data, fetched_at"
         placeholders = ", ".join(["?"] * (len(db_cols) + 2))
-        sql = f"INSERT OR REPLACE INTO {table} ({col_names}) VALUES ({placeholders})"
+        if on_conflict:
+            sql = f"INSERT INTO {table} ({col_names}) VALUES ({placeholders}) {on_conflict}"
+        else:
+            sql = f"INSERT OR REPLACE INTO {table} ({col_names}) VALUES ({placeholders})"
 
         for row in reader:
             key_values = [str(row.get(csv_col, "")) for csv_col, _ in csv_key_map]
@@ -284,7 +308,9 @@ class BulkFetcher:
 
                 # Download the CSV and import it.
                 text = self._download_csv(download_url)
-                rows = self._import_csv_text(text, conn, table, csv_key_map, numeric_columns)
+                rows = self._import_csv_text(
+                    text, conn, table, csv_key_map, numeric_columns, config.get("on_conflict")
+                )
                 total_rows += rows
                 logger.info(
                     "  [%d/%d] %s -> %d rows (%.1f KB)",

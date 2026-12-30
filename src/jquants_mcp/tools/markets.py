@@ -264,7 +264,8 @@ def register(
         collapsed="latest_calc_per_reporter" and a note. A cached answer holds at most
         10,000 rows; truncated=true means it was cut there (narrow the range or
         give a code). partial=true: rows may be missing (the API failed and the
-        cached rows were returned instead, or the answer was truncated).
+        cached rows were returned instead, or the answer was truncated). When the
+        API fails for a range outside the cached dates, the API error is returned.
 
         [Supported plans] Standard / Premium
 
@@ -599,9 +600,8 @@ _SHORT_SALE_TABLE_MAX_ROWS = 10_000
 #: Marks a table answer: the importer keeps one report per (disc_date, code,
 #: reporter_name), the one with the latest CalcDate. Reports of earlier
 #: calculation dates disclosed on the same day (bulk back-disclosures) are not
-#: in the table, so a table answer is not the full API set. (bulk_fetch_all.py
-#: resolves the same key by CSV order instead, so a table it filled keeps the
-#: last report listed, not necessarily the latest calculation.)
+#: in the table, so a table answer is not the full API set. bulk_fetch_all.py
+#: applies the same rule (later CalcDate, then the larger ratio).
 _SHORT_SALE_COLLAPSED = "latest_calc_per_reporter"
 _SHORT_SALE_COLLAPSED_NOTE = (
     "From the local cache: one report per reporter, stock and disclosure date "
@@ -752,19 +752,22 @@ def _short_sale_table_fallback(
     complete. A query without filters gets the newest disclosure date's rows,
     like the response-cache entry the importer writes for it.
     """
-    span = cache.get_short_sale_report_disc_range()
-    if span is None:
-        return None
-    lo, hi = query["disc_date_from"], query["disc_date_to"]
-    if (lo and hi and lo > hi) or (lo and lo > span[1]) or (hi and hi < span[0]):
-        return None
     if not any(query.values()):
         # The newest date the plan may read: a delayed plan (Free) cannot see
-        # the table's MAX, and picking it would return nothing
+        # the table's MAX, and picking it would return nothing. None also
+        # covers an absent or empty table.
         latest = cache.get_short_sale_report_latest_disc_date()
         if latest is None:
             return None
         query = {**query, "disc_date_from": latest, "disc_date_to": latest}
+        span = (latest, latest)
+    else:
+        span = cache.get_short_sale_report_disc_range()
+        if span is None:
+            return None
+        lo, hi = query["disc_date_from"], query["disc_date_to"]
+        if (lo and hi and lo > hi) or (lo and lo > span[1]) or (hi and hi < span[0]):
+            return None
     result = _short_sale_table_answer(cache, query, span)
     logger.info(
         "%s failed (%s), returning cached markets_short_sale_report (%d rows)",

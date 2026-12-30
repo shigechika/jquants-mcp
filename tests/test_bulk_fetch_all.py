@@ -103,6 +103,60 @@ class TestImportCsvTextNumericColumns:
 
 
 # ---------------------------------------------------------------------------
+# markets_short_sale_report: a colliding key keeps the later CalcDate
+# ---------------------------------------------------------------------------
+
+
+class TestShortSaleReportKeepsLatestCalc:
+    _HEADER = "Code,DiscDate,CalcDate,SSName,ShrtPosToSO\n"
+
+    def _import(self, tmp_path: Path, body: str) -> list[dict]:
+        from jquants_mcp.cache.schema import BULK_TABLES, generate_ddl
+
+        fetcher = _make_fetcher(tmp_path)
+        conn = sqlite3.connect(str(tmp_path / "test.db"))
+        conn.execute(
+            generate_ddl("markets_short_sale_report", BULK_TABLES["markets_short_sale_report"])
+        )
+        cfg = ENDPOINTS["short_sale_report"]
+        fetcher._import_csv_text(
+            self._HEADER + body,
+            conn,
+            cfg["table"],
+            cfg["csv_key_map"],
+            on_conflict=cfg["on_conflict"],
+        )
+        rows = [
+            json.loads(r[0]) for r in conn.execute("SELECT data FROM markets_short_sale_report")
+        ]
+        conn.close()
+        return rows
+
+    def test_later_calc_date_wins_in_reverse_order(self, tmp_path):
+        rows = self._import(
+            tmp_path,
+            "72030,2026-12-02,2026-11-30,A,0.012\n72030,2026-12-02,2026-11-27,A,0.020\n",
+        )
+        assert [(r["CalcDate"], r["ShrtPosToSO"]) for r in rows] == [("2026-11-30", 0.012)]
+
+    def test_later_calc_date_wins_in_order(self, tmp_path):
+        rows = self._import(
+            tmp_path,
+            "72030,2026-12-02,2026-11-27,A,0.020\n72030,2026-12-02,2026-11-30,A,0.012\n",
+        )
+        assert [r["CalcDate"] for r in rows] == ["2026-11-30"]
+
+    def test_a_calc_date_tie_keeps_the_larger_ratio(self, tmp_path):
+        rows = self._import(
+            tmp_path,
+            "72030,2026-12-02,2026-11-30,A,0.020\n"
+            "72030,2026-12-02,2026-11-30,A,0.012\n"
+            "72030,2026-12-02,2026-11-30,A,\n",
+        )
+        assert [r["ShrtPosToSO"] for r in rows] == [0.020]
+
+
+# ---------------------------------------------------------------------------
 # Tests for ENDPOINTS config
 # ---------------------------------------------------------------------------
 
