@@ -2310,6 +2310,34 @@ class CacheStore:
             return None
         return (str(row[0])[:10], str(row[1])[:10])
 
+    def get_short_sale_report_latest_disc_date(self) -> str | None:
+        """Return the newest ``disc_date`` inside the effective plan's window.
+
+        A plan with a delay (Free) cannot see the newest dates, so the newest
+        date it may read is picked, not the table's MAX. Returns None when the
+        table is absent or has no row in the window.
+        """
+        conn = self._ensure_connection()
+        if conn is None:
+            return None
+        plan_min, plan_max = self._plan_bounds()
+        conds: list[str] = []
+        params: list[str] = []
+        if plan_min:
+            conds.append("disc_date >= ?")
+            params.append(plan_min)
+        if plan_max:
+            conds.append("disc_date <= ?")
+            params.append(plan_max)
+        where = f"WHERE {' AND '.join(conds)}" if conds else ""
+        try:
+            row = conn.execute(
+                f"SELECT MAX(disc_date) FROM markets_short_sale_report {where}", params
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return str(row[0])[:10] if row and row[0] else None
+
     def get_short_sale_report_disc_dates(self, date_from: str, date_to: str) -> set[str]:
         """Return the distinct ``disc_date`` values in [date_from, date_to].
 

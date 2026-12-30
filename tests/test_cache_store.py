@@ -2545,7 +2545,19 @@ class TestShortSaleReportTable:
         self._seed(cache_store, [("72030", "2026-12-01", "A", {"Code": 72030})])
         assert cache_store.get_short_sale_report_rows()[0]["Code"] == "72030"
 
+    def test_latest_disc_date_respects_the_plan_window(self, cache_store: CacheStore):
+        recent = (date.today() - timedelta(days=7)).isoformat()
+        older = (date.today() - timedelta(days=200)).isoformat()
+        self._seed(
+            cache_store,
+            [("72030", older, "A", {"Code": "72030"}), ("72030", recent, "A", {"Code": "72030"})],
+        )
+        assert cache_store.get_short_sale_report_latest_disc_date() == recent
+        cache_store.default_plan = "free"
+        assert cache_store.get_short_sale_report_latest_disc_date() == older
+
     def test_absent_table_has_no_disc_dates(self, cache_store: CacheStore):
+        assert cache_store.get_short_sale_report_latest_disc_date() is None
         assert cache_store.get_short_sale_report_disc_dates("2026-12-01", "2026-12-03") == set()
 
 

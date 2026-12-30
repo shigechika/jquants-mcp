@@ -260,7 +260,8 @@ def register(
         Answered from the local cache (source="cache") when it holds every
         business day of a bounded disclosure date range; otherwise from the
         API. The cache keeps one report per reporter, stock and disclosure
-        date (the latest calculation date). A cached answer holds at most
+        date (the latest calculation date); such answers carry
+        collapsed="latest_calc_per_reporter" and a note. A cached answer holds at most
         10,000 rows; truncated=true means it was cut there (narrow the range or
         give a code). partial=true: rows may be missing (the API failed and the
         cached rows were returned instead, or the answer was truncated).
@@ -595,6 +596,19 @@ _SHORT_SALE_ENDPOINT = "/markets/short-sale-report"
 #: disclosure date, so this is roughly a month of every stock's reports.
 _SHORT_SALE_TABLE_MAX_ROWS = 10_000
 
+#: Marks a table answer: the importer keeps one report per (disc_date, code,
+#: reporter_name), the one with the latest CalcDate. Reports of earlier
+#: calculation dates disclosed on the same day (bulk back-disclosures) are not
+#: in the table, so a table answer is not the full API set. (bulk_fetch_all.py
+#: resolves the same key by CSV order instead, so a table it filled keeps the
+#: last report listed, not necessarily the latest calculation.)
+_SHORT_SALE_COLLAPSED = "latest_calc_per_reporter"
+_SHORT_SALE_COLLAPSED_NOTE = (
+    "From the local cache: one report per reporter, stock and disclosure date "
+    "(the latest calculation date). Earlier calculation dates disclosed on the "
+    "same day are not included."
+)
+
 
 async def _get_short_sale_report(
     client: JQuantsClient,
@@ -745,7 +759,12 @@ def _short_sale_table_fallback(
     if (lo and hi and lo > hi) or (lo and lo > span[1]) or (hi and hi < span[0]):
         return None
     if not any(query.values()):
-        query = {**query, "disc_date_from": span[1], "disc_date_to": span[1]}
+        # The newest date the plan may read: a delayed plan (Free) cannot see
+        # the table's MAX, and picking it would return nothing
+        latest = cache.get_short_sale_report_latest_disc_date()
+        if latest is None:
+            return None
+        query = {**query, "disc_date_from": latest, "disc_date_to": latest}
     result = _short_sale_table_answer(cache, query, span)
     logger.info(
         "%s failed (%s), returning cached markets_short_sale_report (%d rows)",
@@ -766,7 +785,9 @@ def _short_sale_table_answer(
     table's span, and every answer is capped at ``_SHORT_SALE_TABLE_MAX_ROWS``
     rows (the earliest in disclosure date order). A capped answer carries
     ``truncated: True`` and ``partial: True``; narrow the range or give a code
-    to get the rest.
+    to get the rest. Every answer carries ``collapsed`` and ``note``: the
+    table holds the latest calculation per reporter, stock and disclosure
+    date, not every report the API lists.
     """
     if not query["code"]:
         query = {
@@ -775,7 +796,11 @@ def _short_sale_table_answer(
             "disc_date_to": query["disc_date_to"] or span[1],
         }
     rows = cache.get_short_sale_report_rows(**query, limit=_SHORT_SALE_TABLE_MAX_ROWS + 1)
-    result: dict[str, Any] = {"source": "cache"}
+    result: dict[str, Any] = {
+        "source": "cache",
+        "collapsed": _SHORT_SALE_COLLAPSED,
+        "note": _SHORT_SALE_COLLAPSED_NOTE,
+    }
     if len(rows) > _SHORT_SALE_TABLE_MAX_ROWS:
         rows = rows[:_SHORT_SALE_TABLE_MAX_ROWS]
         result.update(truncated=True, partial=True)

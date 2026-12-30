@@ -747,7 +747,8 @@ class TestGetMarketsShortSaleReportFromTable:
             result = await _call(
                 "get_markets_short_sale_report", code="99840", disc_date="2026-12-02"
             )
-        assert result == {"count": 0, "data": [], "source": "cache"}
+        assert result["count"] == 0 and result["data"] == []
+        assert result["source"] == "cache" and "partial" not in result
 
     async def test_table_answer_is_not_written_to_the_response_cache(self, mock_env):
         from jquants_mcp.cache.store import make_cache_key
@@ -831,7 +832,8 @@ class TestGetMarketsShortSaleReportFromTable:
         api = AsyncMock(side_effect=PlanRestrictionError("plan restriction", status_code=403))
         with patch.object(mock_env["client"], "get_all_pages", api):
             result = await _call("get_markets_short_sale_report", code="99840")
-        assert result == {"count": 0, "data": [], "source": "cache", "partial": True}
+        assert result["count"] == 0 and result["data"] == []
+        assert result["source"] == "cache" and result["partial"] is True
 
     async def test_a_rate_limit_without_table_data_is_raised(self, mock_env):
         api = AsyncMock(side_effect=RateLimitError("rate limited"))
@@ -908,7 +910,8 @@ class TestGetMarketsShortSaleReportFromTable:
                 disc_date_from="2026-12-05",
                 disc_date_to="2026-12-06",
             )
-        assert result == {"count": 0, "data": [], "source": "cache"}
+        assert result["count"] == 0 and result["data"] == []
+        assert result["source"] == "cache" and "partial" not in result
 
     async def test_a_table_answer_is_capped(self, mock_env, monkeypatch):
         from jquants_mcp.tools import markets
@@ -967,6 +970,40 @@ class TestGetMarketsShortSaleReportFromTable:
             )
         api.assert_called_once()
         assert result.get("error") is True
+
+    async def test_table_answers_say_they_are_collapsed(self, mock_env):
+        """Covered answers and fallbacks both mark the latest-calculation collapse."""
+        _seed_short_sale_table(mock_env["cache"], _SSR_ROWS)
+        covered = await _call("get_markets_short_sale_report", disc_date="2026-12-02")
+        api = AsyncMock(side_effect=PlanRestrictionError("plan restriction", status_code=403))
+        with patch.object(mock_env["client"], "get_all_pages", api):
+            fallback = await _call("get_markets_short_sale_report", code="72030")
+        for result in (covered, fallback):
+            assert result["collapsed"] == "latest_calc_per_reporter"
+            assert "latest calculation date" in result["note"]
+
+    async def test_api_answers_are_not_marked_collapsed(self, mock_env):
+        api = AsyncMock(return_value=[{"Code": "72030", "DiscDate": "2026-12-04"}])
+        with patch.object(mock_env["client"], "get_all_pages", api):
+            result = await _call("get_markets_short_sale_report", code="72030")
+        assert "collapsed" not in result and "note" not in result
+
+    async def test_free_plan_fallback_picks_the_newest_date_it_may_read(self, mock_env):
+        """Free sees nothing newer than 12 weeks: the table's MAX is out of reach."""
+        today = date.today()
+        visible = (today - timedelta(days=200)).isoformat()
+        delayed = (today - timedelta(days=7)).isoformat()
+        rows = [
+            {"Code": "72030", "DiscDate": visible, "SSName": "A"},
+            {"Code": "67580", "DiscDate": delayed, "SSName": "C"},
+        ]
+        _seed_short_sale_table(mock_env["cache"], rows)
+        mock_env["cache"].default_plan = "free"
+        api = AsyncMock(side_effect=PlanRestrictionError("plan restriction", status_code=403))
+        with patch.object(mock_env["client"], "get_all_pages", api):
+            result = await _call("get_markets_short_sale_report")
+        assert [r["DiscDate"] for r in result["data"]] == [visible]
+        assert result["partial"] is True
 
     async def test_invalid_code_is_rejected(self, mock_env):
         api = AsyncMock(side_effect=AssertionError("API must not be called"))
