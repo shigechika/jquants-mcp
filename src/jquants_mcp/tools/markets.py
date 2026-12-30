@@ -258,9 +258,10 @@ def register(
         For sector-level short ratios (業種別空売り比率), use get_markets_short_ratio instead.
 
         Answered from the local cache (source="cache") when it holds every
-        disclosure date asked for (a bounded disclosure date range); otherwise
-        from the API. partial=true: the API failed and the cached rows were
-        returned instead, which may miss rows.
+        business day of a bounded disclosure date range; otherwise from the
+        API. The cache keeps one report per reporter, stock and disclosure
+        date (the latest calculation date). partial=true: the API failed and
+        the cached rows were returned instead, which may miss rows.
 
         [Supported plans] Standard / Premium
 
@@ -681,14 +682,18 @@ def _short_sale_table_query(
 def _short_sale_table_covers(cache: CacheStore, query: dict[str, str | None]) -> bool:
     """True when the table alone answers ``query`` completely.
 
-    The importer writes each disclosure date whole, so every date between the
-    table's first and last disclosure date is complete. A query is covered
-    when its disclosure date range is bounded on both sides (the lower side by
-    the plan's window when not given) and lies within that span.
+    The importer writes each disclosure date whole, and JPX discloses reports
+    on every business day, so a range is covered when the table holds rows on
+    every business day in it (``CacheStore.expected_trading_days``: the plan's
+    window bounds an open lower side, and the range ends at today). A day
+    missing from the table, such as an import that skipped a file, leaves the
+    range unproven.
 
     Not covered:
 
-    - an open-ended range: disclosures newer than the last import may exist;
+    - a range without an upper bound: disclosures newer than the last import
+      may exist;
+    - a range without a lower bound on a plan without a retention floor;
     - a ``calc_date`` filter: the importer keeps one row per
       (code, disc_date, reporter_name), the one with the latest ``CalcDate``,
       so earlier calculation dates reported on the same day can be missing.
@@ -698,32 +703,35 @@ def _short_sale_table_covers(cache: CacheStore, query: dict[str, str | None]) ->
     lo, hi = query["disc_date_from"], query["disc_date_to"]
     if not hi:
         return False
-    plan_min, _ = cache.plan_bounds()
-    if plan_min and (lo is None or lo < plan_min):
-        lo = plan_min
-    if lo is None:
+    expected = cache.expected_trading_days(lo, hi)
+    if expected is None:
         return False
-    span = cache.get_short_sale_report_disc_range()
-    return span is not None and span[0] <= lo and hi <= span[1]
+    if cache.get_short_sale_report_disc_range() is None:
+        return False  # no table, or an empty one
+    if not expected:
+        return True  # no business day in the range: nothing can be disclosed
+    present = cache.get_short_sale_report_disc_dates(expected[0], expected[-1])
+    return set(expected) <= present
 
 
 def _short_sale_table_fallback(
     cache: CacheStore, query: dict[str, str | None], error: Exception
 ) -> dict[str, Any] | None:
-    """Table rows for ``query`` after an API failure, or None when there are none.
+    """Table rows for ``query`` after an API failure, or None without table data.
 
+    None only when the table is absent or empty, so the API error surfaces as
+    before. Otherwise the matching rows are returned, possibly none (a stock
+    without reports), flagged ``partial`` because nothing proves them complete.
     A query without filters gets the newest disclosure date's rows, like the
     response-cache entry the importer writes for it.
     """
+    span = cache.get_short_sale_report_disc_range()
+    if span is None:
+        return None
     if any(query.values()):
         rows = cache.get_short_sale_report_rows(**query)
     else:
-        span = cache.get_short_sale_report_disc_range()
-        if span is None:
-            return None
         rows = cache.get_short_sale_report_rows(disc_date_from=span[1], disc_date_to=span[1])
-    if not rows:
-        return None
     logger.info(
         "%s failed (%s), returning cached markets_short_sale_report (%d rows)",
         _SHORT_SALE_ENDPOINT,

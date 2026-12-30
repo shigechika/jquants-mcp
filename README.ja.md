@@ -517,7 +517,7 @@ mcp-stdio serve ... --enable-oauth \
 
 - **Tier 1（行レベル）**: 時系列データを日付×コードで管理。増分取得・株式分割検知（AdjFactor 比較）に対応。
   - `equities_bars_daily`, `equities_master`, `equities_valuation`, `fins_summary`, `indices_bars_daily_topix`, `investor_types`, `markets_margin_interest`, `markets_margin_alert`, `markets_short_ratio`, `markets_breakdown`, `markets_calendar`
-  - `markets_short_sale_report` はサーバーではなく外部のインポーター（JPX の空売り残高 CSV など）が埋める。`get_markets_short_sale_report` は、問われた開示日がすべて入っているとき（`disc_date`、または両端のある `disc_date_from`〜`disc_date_to`）はこの表から答え、そうでなければ API に問い合わせる。API が失敗したとき（プランによっては 403 を返す）は、表の該当行を `partial: true` 付きで返す。`calc_date` を指定したときは必ず先に API に問い合わせる（表は報告者・開示日ごとに計算日を 1 つしか持たない）。
+  - `markets_short_sale_report` はサーバーではなく外部のインポーター（JPX の空売り残高 CSV など）が埋める。`get_markets_short_sale_report` は、両端のある開示日の範囲（`disc_date`、または `disc_date_from`〜`disc_date_to`）の営業日がすべて入っているときはこの表から答え、そうでなければ API に問い合わせる。API が失敗したとき（プランによっては 403 を返す）は、表の該当行を `partial: true` 付きで返す。表は報告者・銘柄・開示日ごとに 1 件（計算日が最新のもの）だけを持つ。そのため `calc_date` を指定したときは必ず先に API に問い合わせる。
 - **Tier 2（レスポンスレベル）**: API レスポンス全体を TTL 付きでキャッシュ（エンドポイントにより 6h / 24h / 7d）。日次の `/markets/*` は [J-Quants のデータ更新時刻](https://jpx-jquants.com/en/spec/data-update) にもとづき次の公表時刻で失効し、公表時刻の直後は当日分が届くまで取り直す（`cache/publication.py`）。
 
 キャッシュの保存先はデフォルトで `~/.cache/jquants-mcp/cache.db` です。

@@ -2310,6 +2310,24 @@ class CacheStore:
             return None
         return (str(row[0])[:10], str(row[1])[:10])
 
+    def get_short_sale_report_disc_dates(self, date_from: str, date_to: str) -> set[str]:
+        """Return the distinct ``disc_date`` values in [date_from, date_to].
+
+        Returns an empty set when the table is absent.
+        """
+        conn = self._ensure_connection()
+        if conn is None:
+            return set()
+        try:
+            rows = conn.execute(
+                "SELECT DISTINCT disc_date FROM markets_short_sale_report "
+                "WHERE disc_date >= ? AND disc_date <= ?",
+                (date_from, date_to),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return set()
+        return {str(row[0])[:10] for row in rows}
+
     def get_short_sale_report_rows(
         self,
         *,
@@ -2349,7 +2367,13 @@ class CacheStore:
             rows = conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError:
             return []
-        return [json.loads(row["data"]) for row in rows]
+        records = [json.loads(row["data"]) for row in rows]
+        for rec in records:
+            # bulk_fetch_all.py stores every numeric-looking CSV value as a
+            # number; the API returns Code as a string
+            if isinstance(rec.get("Code"), int):
+                rec["Code"] = str(rec["Code"])
+        return records
 
     def get_latest_close_map(
         self,

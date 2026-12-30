@@ -2535,6 +2535,18 @@ class TestShortSaleReportTable:
         # CalcDate is compared on its date part
         rows = cache_store.get_short_sale_report_rows(calc_date="2026-11-30")
         assert [r["Code"] for r in rows] == ["72030", "67580"]
+        assert cache_store.get_short_sale_report_disc_dates("2026-12-02", "2026-12-03") == {
+            "2026-12-02",
+            "2026-12-03",
+        }
+
+    def test_numeric_code_is_returned_as_a_string(self, cache_store: CacheStore):
+        """bulk_fetch_all.py stores Code as a number; the API returns a string."""
+        self._seed(cache_store, [("72030", "2026-12-01", "A", {"Code": 72030})])
+        assert cache_store.get_short_sale_report_rows()[0]["Code"] == "72030"
+
+    def test_absent_table_has_no_disc_dates(self, cache_store: CacheStore):
+        assert cache_store.get_short_sale_report_disc_dates("2026-12-01", "2026-12-03") == set()
 
 
 class TestGetEarningsInRange:

@@ -826,6 +826,19 @@ class TestGetMarketsShortSaleReportFromTable:
         assert result["partial"] is True
         assert [r["DiscDate"] for r in result["data"]] == ["2026-12-03"]
 
+    async def test_a_stock_without_reports_falls_back_to_an_empty_answer(self, mock_env):
+        _seed_short_sale_table(mock_env["cache"], _SSR_ROWS)
+        api = AsyncMock(side_effect=PlanRestrictionError("plan restriction", status_code=403))
+        with patch.object(mock_env["client"], "get_all_pages", api):
+            result = await _call("get_markets_short_sale_report", code="99840")
+        assert result == {"count": 0, "data": [], "source": "cache", "partial": True}
+
+    async def test_a_rate_limit_without_table_data_is_raised(self, mock_env):
+        api = AsyncMock(side_effect=RateLimitError("rate limited"))
+        with patch.object(mock_env["client"], "get_all_pages", api):
+            with pytest.raises(Exception, match="rate limited"):
+                await _call("get_markets_short_sale_report", code="72030")
+
     @pytest.mark.parametrize("records", [None, []], ids=["absent", "empty"])
     async def test_without_table_rows_the_api_error_is_returned(self, mock_env, records):
         if records is not None:
@@ -846,21 +859,56 @@ class TestGetMarketsShortSaleReportFromTable:
         api.assert_called_once()
 
     async def test_plan_window_bounds_an_open_lower_side(self, mock_env):
-        """Standard keeps 10 years: a table reaching back past that covers the lower side."""
-        old = date.today().replace(year=date.today().year - 11).isoformat()
-        latest = date.today().isoformat()
-        rows = [
-            {"Code": "72030", "DiscDate": old, "CalcDate": old, "SSName": "A"},
-            {"Code": "72030", "DiscDate": latest, "CalcDate": latest, "SSName": "A"},
+        """Standard keeps 10 years: the plan window is the lower side to prove."""
+        today = date.today()
+        old = (today - timedelta(days=11 * 366)).isoformat()
+        start = today - timedelta(days=10 * 366 + 7)
+        weekdays = [
+            (start + timedelta(days=n)).isoformat()
+            for n in range((today - start).days + 1)
+            if (start + timedelta(days=n)).weekday() < 5
+        ]
+        rows = [{"Code": "67580", "DiscDate": d, "SSName": "Z"} for d in weekdays]
+        rows += [
+            {"Code": "72030", "DiscDate": old, "SSName": "A"},
+            {"Code": "72030", "DiscDate": weekdays[-1], "SSName": "A"},
         ]
         _seed_short_sale_table(mock_env["cache"], rows)
         mock_env["cache"].default_plan = "standard"
         api = AsyncMock(side_effect=AssertionError("API must not be called"))
         with patch.object(mock_env["client"], "get_all_pages", api):
-            result = await _call("get_markets_short_sale_report", code="72030", disc_date_to=latest)
+            result = await _call(
+                "get_markets_short_sale_report", code="72030", disc_date_to=today.isoformat()
+            )
         # The row older than the plan window is not returned
-        assert [r["DiscDate"] for r in result["data"]] == [latest]
+        assert [r["DiscDate"] for r in result["data"]] == [weekdays[-1]]
         assert result["source"] == "cache"
+
+    async def test_a_business_day_missing_from_the_table_is_unproven(self, mock_env):
+        # 2026-12-02 (Wednesday) was never imported
+        rows = [r for r in _SSR_ROWS if r["DiscDate"] != "2026-12-02"]
+        _seed_short_sale_table(mock_env["cache"], rows)
+        api = AsyncMock(side_effect=PlanRestrictionError("plan restriction", status_code=403))
+        with patch.object(mock_env["client"], "get_all_pages", api):
+            result = await _call(
+                "get_markets_short_sale_report",
+                disc_date_from="2026-12-01",
+                disc_date_to="2026-12-03",
+            )
+        api.assert_called_once()
+        assert result["partial"] is True
+        assert result["count"] == 2
+
+    async def test_a_weekend_only_range_is_empty(self, mock_env):
+        _seed_short_sale_table(mock_env["cache"], _SSR_ROWS)
+        api = AsyncMock(side_effect=AssertionError("API must not be called"))
+        with patch.object(mock_env["client"], "get_all_pages", api):
+            result = await _call(
+                "get_markets_short_sale_report",
+                disc_date_from="2026-12-05",
+                disc_date_to="2026-12-06",
+            )
+        assert result == {"count": 0, "data": [], "source": "cache"}
 
     async def test_invalid_code_is_rejected(self, mock_env):
         api = AsyncMock(side_effect=AssertionError("API must not be called"))
