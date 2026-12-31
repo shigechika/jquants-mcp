@@ -26,6 +26,7 @@ from jquants_mcp.cache.schema import (
     generate_ddl,
     migrate_add_fins_indexes,
     migrate_add_fwdnp_index,
+    migrate_short_sale_calc_date_pk,
     migrate_split_fins_pk,
     migrate_drop_plan,
 )
@@ -801,6 +802,7 @@ class CacheStore:
         self._migrate_add_fins_indexes()
         self._migrate_split_fins_pk()
         self._migrate_add_fwdnp_index()
+        migrate_short_sale_calc_date_pk(conn)
         ensure_cross_section_indexes(conn)
 
     def _migrate_drop_plan(self) -> None:
@@ -2369,8 +2371,9 @@ class CacheStore:
 
         Dates are ``YYYY-MM-DD``; ``code`` is the 5-digit code. The plan's date
         window is applied to ``disc_date`` as in ``get_rows``. ``calc_date``
-        matches the record's ``CalcDate`` field. Returns an empty list when the
-        table is absent.
+        matches the key column (the record's ``CalcDate`` date part). Rows are
+        ordered by (disc_date, code, reporter_name, calc_date). Returns an
+        empty list when the table is absent.
 
         Args:
             code: 5-digit stock code.
@@ -2388,11 +2391,11 @@ class CacheStore:
             key_filter, self._effective_plan(), "disc_date", disc_date_from, disc_date_to
         )
         if calc_date:
-            where += " AND substr(json_extract(data, '$.CalcDate'), 1, 10) = ?"
+            where += " AND calc_date = ?"
             params.append(calc_date)
         sql = (
             f"SELECT data FROM markets_short_sale_report WHERE {where} "
-            "ORDER BY disc_date, code, reporter_name"
+            "ORDER BY disc_date, code, reporter_name, calc_date"
         )
         if limit is not None:
             sql += " LIMIT ?"

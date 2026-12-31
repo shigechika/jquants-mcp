@@ -33,7 +33,7 @@ import httpx
 # script can run inside a foreign venv that doesn't have jquants-mcp
 # installed, as long as the repo is on disk.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from jquants_mcp.cache.schema import all_ddl
+from jquants_mcp.cache.schema import all_ddl, short_sale_pk_has_calc_date
 from jquants_mcp.config import Settings
 
 logging.basicConfig(
@@ -52,12 +52,25 @@ BATCH_SIZE = 5_000
 # ========================================
 
 
+#: Key columns stored as their date part (YYYY-MM-DD): a time suffix in the
+#: CSV value would otherwise split one calculation date into several keys.
+_DATE_PART_KEYS = frozenset({"calc_date"})
+
+
+def _key_value(row: dict[str, str], csv_col: str, db_col: str) -> str:
+    """The DB key value of ``row``'s ``csv_col`` (date part only for date keys)."""
+    value = str(row.get(csv_col, ""))
+    return value[:10] if db_col in _DATE_PART_KEYS else value
+
+
 def _latest_calc_rank(row: dict[str, str]) -> tuple[str, float]:
     """Rank a short-sale-report CSV row: later CalcDate first, then the larger ratio.
 
     CalcDate is compared on its date part (a time suffix is ignored); an empty
-    or non-numeric ShrtPosToSO ranks lowest. The same rule as the JPX CSV
-    importer that fills markets_short_sale_report in production.
+    or non-numeric ShrtPosToSO ranks lowest. calc_date is part of the key, so
+    within one key only the ratio decides (two reports of one reporter, stock,
+    disclosure and calculation date). The same rule as the JPX CSV importer
+    that fills markets_short_sale_report in production.
     """
     try:
         ratio = float(row.get("ShrtPosToSO") or "")
@@ -105,10 +118,15 @@ ENDPOINTS: dict[str, dict] = {
     "short_sale_report": {
         "api_path": "/markets/short-sale-report",
         "table": "markets_short_sale_report",
-        "csv_key_map": [("Code", "code"), ("DiscDate", "disc_date"), ("SSName", "reporter_name")],
-        # One key can list several calculation dates in a file; keep the
-        # later CalcDate (on a tie, the larger ratio) instead of whichever CSV
-        # row came last. Rows from earlier imports are still replaced, so a
+        "csv_key_map": [
+            ("Code", "code"),
+            ("DiscDate", "disc_date"),
+            ("SSName", "reporter_name"),
+            ("CalcDate", "calc_date"),
+        ],
+        # Each calculation date is its own key. Rows of a file that still share
+        # a key are reduced to the larger ratio instead of whichever CSV row
+        # came last. Rows from earlier imports are still replaced, so a
         # corrected file overwrites them.
         "keep_latest_calc": True,
     },
@@ -249,14 +267,14 @@ class BulkFetcher:
         if keep_latest_calc:
             picked: dict[tuple[str, ...], dict[str, str]] = {}
             for row in reader:
-                key = tuple(str(row.get(csv_col, "")) for csv_col, _ in csv_key_map)
+                key = tuple(_key_value(row, csv_col, db_col) for csv_col, db_col in csv_key_map)
                 prev = picked.get(key)
                 if prev is None or _latest_calc_rank(row) > _latest_calc_rank(prev):
                     picked[key] = row
             rows = picked.values()
 
         for row in rows:
-            key_values = [str(row.get(csv_col, "")) for csv_col, _ in csv_key_map]
+            key_values = [_key_value(row, csv_col, db_col) for csv_col, db_col in csv_key_map]
             num_values: list[float | None] = [
                 (float(v) if (v := row.get(csv_col, "")) else None) for csv_col, _ in num_cols
             ]
@@ -290,6 +308,16 @@ class BulkFetcher:
         # Ensure the destination table exists.
         conn.execute(TABLE_DDL[table])
         conn.commit()
+        if table == "markets_short_sale_report" and short_sale_pk_has_calc_date(conn) is False:
+            # The old (code, disc_date, reporter_name) table has no calc_date
+            # column. The server rebuilds it on start
+            # (migrate_short_sale_calc_date_pk); this script does not.
+            logger.error(
+                "  %s has the old primary key without calc_date: start the server "
+                "once to migrate it, then rerun (skipped)",
+                table,
+            )
+            return 0
 
         with httpx.Client(
             base_url=self._base_url,

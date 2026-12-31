@@ -191,3 +191,173 @@ class TestCoverage:
         """ALL_TABLE_NAMES includes all Tier 1 tables + response_cache + screener_results."""
         expected = frozenset(TIER1_TABLES.keys()) | {"response_cache", "screener_results"}
         assert ALL_TABLE_NAMES == expected
+
+
+# ---------------------------------------------------------------------------
+# migrate_short_sale_calc_date_pk (user_version 7)
+# ---------------------------------------------------------------------------
+
+
+class TestMigrateShortSaleCalcDatePk:
+    _OLD_DDL = (
+        "CREATE TABLE markets_short_sale_report ("
+        " code TEXT NOT NULL, disc_date TEXT NOT NULL, reporter_name TEXT NOT NULL,"
+        " data TEXT NOT NULL, fetched_at REAL NOT NULL,"
+        " PRIMARY KEY (code, disc_date, reporter_name))"
+    )
+
+    def _old_table(self, version: int = 6):
+        import json
+        import sqlite3
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute(self._OLD_DDL)
+        conn.executemany(
+            "INSERT INTO markets_short_sale_report VALUES (?, ?, ?, ?, ?)",
+            [
+                ("72030", "2026-12-02", "A", json.dumps({"CalcDate": "2026-11-30"}), 1.0),
+                ("72030", "2026-12-02", "B", json.dumps({"CalcDate": "2026-11-30 00:00:00"}), 2.0),
+                ("67580", "2021-12-28", "C", json.dumps({}), 3.0),
+            ],
+        )
+        conn.execute(f"PRAGMA user_version = {version}")
+        conn.commit()
+        return conn
+
+    @staticmethod
+    def _pk(conn) -> list[str]:
+        cols = conn.execute("PRAGMA table_info(markets_short_sale_report)").fetchall()
+        return [c[1] for c in sorted((c for c in cols if c[5] > 0), key=lambda c: c[5])]
+
+    def test_old_pk_is_rebuilt_with_calc_date(self):
+        from jquants_mcp.cache.schema import migrate_short_sale_calc_date_pk
+
+        conn = self._old_table()
+        migrate_short_sale_calc_date_pk(conn)
+        assert self._pk(conn) == ["code", "disc_date", "reporter_name", "calc_date"]
+        rows = conn.execute(
+            "SELECT code, reporter_name, calc_date, fetched_at FROM markets_short_sale_report "
+            "ORDER BY code, reporter_name"
+        ).fetchall()
+        assert rows == [
+            ("67580", "C", "", 3.0),
+            ("72030", "A", "2026-11-30", 1.0),
+            ("72030", "B", "2026-11-30", 2.0),
+        ]
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        indexes = {r[1] for r in conn.execute("PRAGMA index_list(markets_short_sale_report)")}
+        assert "idx_mssr_disc_date" in indexes
+        # a second calculation date of the same day now fits
+        conn.execute(
+            "INSERT INTO markets_short_sale_report VALUES (?, ?, ?, ?, ?, ?)",
+            ("72030", "2026-12-02", "A", "2026-11-27", "{}", 4.0),
+        )
+
+    def test_is_idempotent(self):
+        from jquants_mcp.cache.schema import migrate_short_sale_calc_date_pk
+
+        conn = self._old_table()
+        migrate_short_sale_calc_date_pk(conn)
+        migrate_short_sale_calc_date_pk(conn)
+        assert conn.execute("SELECT COUNT(*) FROM markets_short_sale_report").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+
+    def test_runs_on_an_old_table_even_at_version_7(self):
+        """The PK decides, not user_version: an old-DDL table re-created later is migrated."""
+        from jquants_mcp.cache.schema import migrate_short_sale_calc_date_pk
+
+        conn = self._old_table(version=7)
+        migrate_short_sale_calc_date_pk(conn)
+        assert "calc_date" in self._pk(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+
+    def test_new_table_only_bumps_the_version(self):
+        import sqlite3
+
+        from jquants_mcp.cache.schema import (
+            BULK_TABLES,
+            generate_ddl,
+            migrate_short_sale_calc_date_pk,
+        )
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute(
+            generate_ddl("markets_short_sale_report", BULK_TABLES["markets_short_sale_report"])
+        )
+        conn.execute("PRAGMA user_version = 6")
+        migrate_short_sale_calc_date_pk(conn)
+        assert "calc_date" in self._pk(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+
+    def test_absent_table_stays_absent(self):
+        import sqlite3
+
+        from jquants_mcp.cache.schema import migrate_short_sale_calc_date_pk
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA user_version = 6")
+        migrate_short_sale_calc_date_pk(conn)
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "markets_short_sale_report" not in tables
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+
+    def test_version_is_never_lowered(self):
+        from jquants_mcp.cache.schema import migrate_short_sale_calc_date_pk
+
+        conn = self._old_table(version=9)
+        migrate_short_sale_calc_date_pk(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+
+    def test_version_is_not_raised_past_pending_fins_migrations(self):
+        """At version < 6 the fins migrations have not run; stamping 7 would skip them."""
+        from jquants_mcp.cache.schema import migrate_short_sale_calc_date_pk
+
+        conn = self._old_table(version=2)
+        migrate_short_sale_calc_date_pk(conn)
+        assert "calc_date" in self._pk(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+
+    def test_a_failed_rebuild_is_rolled_back(self, monkeypatch):
+        import sqlite3
+
+        import pytest
+
+        from jquants_mcp.cache import schema
+
+        conn = self._old_table()
+        monkeypatch.setattr(schema, "SHORT_SALE_DISC_DATE_INDEX_DDL", "CREATE INDEX broken")
+        with pytest.raises(sqlite3.OperationalError):
+            schema.migrate_short_sale_calc_date_pk(conn)
+        assert self._pk(conn) == ["code", "disc_date", "reporter_name"]
+        assert conn.execute("SELECT COUNT(*) FROM markets_short_sale_report").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+
+
+def test_short_sale_migration_returns_when_another_process_holds_the_lock(tmp_path, caplog):
+    import json
+
+    from jquants_mcp.cache.schema import migrate_short_sale_calc_date_pk
+
+    db = tmp_path / "c.db"
+    setup = sqlite3.connect(str(db))
+    setup.execute(TestMigrateShortSaleCalcDatePk._OLD_DDL)
+    setup.execute(
+        "INSERT INTO markets_short_sale_report VALUES (?, ?, ?, ?, ?)",
+        ("72030", "2026-12-02", "A", json.dumps({"CalcDate": "2026-11-30"}), 1.0),
+    )
+    setup.execute("PRAGMA user_version = 6")
+    setup.commit()
+    holder = sqlite3.connect(str(db))
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        conn = sqlite3.connect(str(db), timeout=0.1)
+        with caplog.at_level("WARNING"):
+            migrate_short_sale_calc_date_pk(conn)
+        assert "skipped for now" in caplog.text
+        pk = [c[1] for c in conn.execute("PRAGMA table_info(markets_short_sale_report)") if c[5]]
+        assert "calc_date" not in pk
+    finally:
+        holder.rollback()
+    migrate_short_sale_calc_date_pk(conn)
+    pk = [c[1] for c in conn.execute("PRAGMA table_info(markets_short_sale_report)") if c[5]]
+    assert "calc_date" in pk

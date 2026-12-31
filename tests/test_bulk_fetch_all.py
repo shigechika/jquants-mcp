@@ -103,7 +103,7 @@ class TestImportCsvTextNumericColumns:
 
 
 # ---------------------------------------------------------------------------
-# markets_short_sale_report: a colliding key keeps the later CalcDate
+# markets_short_sale_report: each calculation date is its own key
 # ---------------------------------------------------------------------------
 
 
@@ -132,21 +132,25 @@ class TestShortSaleReportKeepsLatestCalc:
             json.loads(r[0]) for r in conn.execute("SELECT data FROM markets_short_sale_report")
         ]
 
-    def test_later_calc_date_wins_in_reverse_order(self, tmp_path):
-        rows = self._import(
+    def test_every_calc_date_of_a_day_is_kept(self, tmp_path):
+        conn = self._conn(tmp_path)
+        self._import(
             tmp_path,
-            self._conn(tmp_path),
+            conn,
             "72030,2026-12-02,2026-11-30,A,0.012\n72030,2026-12-02,2026-11-27,A,0.020\n",
         )
-        assert [(r["CalcDate"], r["ShrtPosToSO"]) for r in rows] == [("2026-11-30", 0.012)]
+        got = conn.execute(
+            "SELECT calc_date, json_extract(data, '$.ShrtPosToSO') "
+            "FROM markets_short_sale_report ORDER BY calc_date"
+        ).fetchall()
+        assert got == [("2026-11-27", 0.020), ("2026-11-30", 0.012)]
 
-    def test_later_calc_date_wins_in_order(self, tmp_path):
-        rows = self._import(
-            tmp_path,
-            self._conn(tmp_path),
-            "72030,2026-12-02,2026-11-27,A,0.020\n72030,2026-12-02,2026-11-30,A,0.012\n",
-        )
-        assert [r["CalcDate"] for r in rows] == ["2026-11-30"]
+    def test_calc_date_is_stored_as_its_date_part(self, tmp_path):
+        conn = self._conn(tmp_path)
+        self._import(tmp_path, conn, "72030,2026-12-02,2026-11-30 00:00:00,A,0.012\n")
+        assert conn.execute("SELECT calc_date FROM markets_short_sale_report").fetchall() == [
+            ("2026-11-30",)
+        ]
 
     def test_a_calc_date_tie_keeps_the_larger_ratio(self, tmp_path):
         rows = self._import(
@@ -200,3 +204,19 @@ class TestEndpointsConfig:
             assert "api_path" in cfg, f"{name} missing api_path"
             assert "table" in cfg, f"{name} missing table"
             assert "csv_key_map" in cfg, f"{name} missing csv_key_map"
+
+
+def test_short_sale_endpoint_skips_a_table_with_the_old_primary_key(tmp_path, caplog):
+    """bulk_fetch_all does not migrate; an old-PK table is left for the server to rebuild."""
+    conn = sqlite3.connect(str(tmp_path / "old.db"))
+    conn.execute(
+        "CREATE TABLE markets_short_sale_report ("
+        " code TEXT NOT NULL, disc_date TEXT NOT NULL, reporter_name TEXT NOT NULL,"
+        " data TEXT NOT NULL, fetched_at REAL NOT NULL,"
+        " PRIMARY KEY (code, disc_date, reporter_name))"
+    )
+    with caplog.at_level("ERROR"):
+        assert _make_fetcher(tmp_path).fetch_endpoint("short_sale_report", conn) == 0
+    assert "old primary key" in caplog.text
+    cols = [c[1] for c in conn.execute("PRAGMA table_info(markets_short_sale_report)")]
+    assert "calc_date" not in cols

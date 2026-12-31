@@ -2505,8 +2505,10 @@ class TestShortSaleReportTable:
         )
         for code, disc, rep, rec in rows:
             conn.execute(
-                "INSERT INTO markets_short_sale_report VALUES (?, ?, ?, ?, ?)",
-                (code, disc, rep, json.dumps(rec), time.time()),
+                "INSERT INTO markets_short_sale_report "
+                "(code, disc_date, reporter_name, calc_date, data, fetched_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (code, disc, rep, str(rec.get("CalcDate", ""))[:10], json.dumps(rec), time.time()),
             )
         conn.commit()
 
