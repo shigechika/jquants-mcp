@@ -5,6 +5,17 @@ For entries prior to the introduction of release-please (up to v0.3.0, released 
 
 ---
 
+## [2.0.0](https://github.com/shigechika/jquants-mcp/compare/v1.11.2...v2.0.0) (2026-12-31)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cache:** markets_short_sale_report's primary key gains calc_date (NOT NULL). An importer that inserts without calc_date fails on a migrated table; ship the importer change first.
+
+### Features
+
+* **cache:** add calc_date to the short-sale-report primary key ([#686](https://github.com/shigechika/jquants-mcp/issues/686)) ([1a442c1](https://github.com/shigechika/jquants-mcp/commit/1a442c1e7bef4af1bda2411f0a63cee34f80e560))
+
 ## [1.11.2](https://github.com/shigechika/jquants-mcp/compare/v1.11.1...v1.11.2) (2026-12-31)
 
 
