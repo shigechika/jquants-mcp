@@ -116,3 +116,30 @@ class TestCompressAndUpload:
         assert "jquants-mcp/cache.db" in renamed
         # The compressed temp file is cleaned up after upload.
         assert not Path(f"{db}.zst").exists()
+
+
+def test_ensure_indexes_migrates_the_short_sale_key_on_the_export_copy(tmp_path):
+    """The shipped cache.db must already have the calc_date key (Cloud Run skips the rebuild)."""
+    import sqlite3
+
+    db = tmp_path / "export.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "CREATE TABLE markets_short_sale_report ("
+        " code TEXT NOT NULL, disc_date TEXT NOT NULL, reporter_name TEXT NOT NULL,"
+        " data TEXT NOT NULL, fetched_at REAL NOT NULL,"
+        " PRIMARY KEY (code, disc_date, reporter_name))"
+    )
+    conn.execute(
+        "INSERT INTO markets_short_sale_report VALUES "
+        "('72030', '2026-12-02', 'A', '{\"CalcDate\": \"2026-11-30\"}', 1.0)"
+    )
+    conn.commit()
+    conn.close()
+    gcs_export_cache._ensure_indexes(db)
+    conn = sqlite3.connect(str(db))
+    pk = [c[1] for c in conn.execute("PRAGMA table_info(markets_short_sale_report)") if c[5]]
+    assert pk == ["code", "disc_date", "reporter_name", "calc_date"]
+    assert conn.execute("SELECT calc_date FROM markets_short_sale_report").fetchall() == [
+        ("2026-11-30",)
+    ]

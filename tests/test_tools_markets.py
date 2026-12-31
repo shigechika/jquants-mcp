@@ -672,8 +672,13 @@ class TestGetMarketsShortSaleReport:
             assert mock_fn.call_count == 1
 
 
-def _seed_short_sale_table(cache: CacheStore, records: list[dict] | None) -> None:
-    """Create markets_short_sale_report as the JPX importer does, and insert records."""
+def _seed_short_sale_table(
+    cache: CacheStore, records: list[dict] | None, full_from: str | None = "2022-01-04"
+) -> None:
+    """Create markets_short_sale_report as the JPX importer does, and insert records.
+
+    ``full_from`` is the completeness mark a full import records (None: none).
+    """
     import json
     import time
 
@@ -686,9 +691,21 @@ def _seed_short_sale_table(cache: CacheStore, records: list[dict] | None) -> Non
     for rec in records or []:
         conn.execute(
             "INSERT INTO markets_short_sale_report "
-            "(code, disc_date, reporter_name, data, fetched_at) VALUES (?, ?, ?, ?, ?)",
-            (rec["Code"], rec["DiscDate"], rec["SSName"], json.dumps(rec), time.time()),
+            "(code, disc_date, reporter_name, calc_date, data, fetched_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                rec["Code"],
+                rec["DiscDate"],
+                rec["SSName"],
+                str(rec.get("CalcDate", ""))[:10],
+                json.dumps(rec),
+                time.time(),
+            ),
         )
+    if full_from:
+        from jquants_mcp.cache.schema import set_short_sale_full_history_from
+
+        set_short_sale_full_history_from(conn, full_from)
     conn.commit()
 
 
@@ -802,9 +819,9 @@ class TestGetMarketsShortSaleReportFromTable:
         assert result["partial"] is True
         assert result["count"] == 3
 
-    async def test_calc_date_is_never_proven_but_filters_the_fallback(self, mock_env):
+    async def test_calc_date_from_the_full_history_is_answered_from_the_table(self, mock_env):
         _seed_short_sale_table(mock_env["cache"], _SSR_ROWS)
-        api = AsyncMock(side_effect=PlanRestrictionError("plan restriction", status_code=403))
+        api = AsyncMock(side_effect=AssertionError("API must not be called"))
         with patch.object(mock_env["client"], "get_all_pages", api):
             result = await _call(
                 "get_markets_short_sale_report",
@@ -812,12 +829,36 @@ class TestGetMarketsShortSaleReportFromTable:
                 disc_date_from="2026-12-01",
                 disc_date_to="2026-12-03",
             )
-        api.assert_called_once()
-        assert result["partial"] is True
+        api.assert_not_called()
+        assert result["source"] == "cache"
+        assert "partial" not in result and "collapsed" not in result
         assert [(r["Code"], r["CalcDate"]) for r in result["data"]] == [
             ("72030", "2026-11-27"),
             ("67580", "2026-11-27"),
         ]
+
+    async def test_calc_date_before_the_full_history_is_never_proven(self, mock_env):
+        _seed_short_sale_table(mock_env["cache"], _SSR_ROWS)
+        api = AsyncMock(side_effect=PlanRestrictionError("plan restriction", status_code=403))
+        with patch.object(mock_env["client"], "get_all_pages", api):
+            result = await _call(
+                "get_markets_short_sale_report",
+                calc_date="20211230",
+                disc_date_from="2026-12-01",
+                disc_date_to="2026-12-03",
+            )
+        api.assert_called_once()
+        assert result["partial"] is True
+        assert result["count"] == 0
+
+    async def test_one_reporter_can_disclose_several_calc_dates_on_a_day(self, mock_env):
+        rows = [
+            {"Code": "13570", "DiscDate": "2026-12-02", "CalcDate": "2026-11-27", "SSName": "A"},
+            {"Code": "13570", "DiscDate": "2026-12-02", "CalcDate": "2026-11-30", "SSName": "A"},
+        ]
+        _seed_short_sale_table(mock_env["cache"], rows)
+        result = await _call("get_markets_short_sale_report", disc_date="2026-12-02")
+        assert [r["CalcDate"] for r in result["data"]] == ["2026-11-27", "2026-11-30"]
 
     async def test_no_filters_fall_back_to_the_latest_disclosure_date(self, mock_env):
         _seed_short_sale_table(mock_env["cache"], _SSR_ROWS)
@@ -971,16 +1012,51 @@ class TestGetMarketsShortSaleReportFromTable:
         api.assert_called_once()
         assert result.get("error") is True
 
-    async def test_table_answers_say_they_are_collapsed(self, mock_env):
-        """Covered answers and fallbacks both mark the latest-calculation collapse."""
-        _seed_short_sale_table(mock_env["cache"], _SSR_ROWS)
+    async def test_only_answers_reaching_before_the_full_history_are_collapsed(self, mock_env):
+        """Rows before 2022-01-04 kept only the latest calculation date; later ones are whole."""
+        old = {"Code": "72030", "DiscDate": "2021-12-28", "CalcDate": "2021-12-24", "SSName": "A"}
+        _seed_short_sale_table(mock_env["cache"], [old, *_SSR_ROWS])
         covered = await _call("get_markets_short_sale_report", disc_date="2026-12-02")
+        assert covered["source"] == "cache"
+        assert "collapsed" not in covered and "note" not in covered
         api = AsyncMock(side_effect=PlanRestrictionError("plan restriction", status_code=403))
         with patch.object(mock_env["client"], "get_all_pages", api):
-            fallback = await _call("get_markets_short_sale_report", code="72030")
-        for result in (covered, fallback):
+            # an open lower side reaches the table's first date (2021-12-28)
+            open_lower = await _call("get_markets_short_sale_report", code="72030")
+            boundary = await _call(
+                "get_markets_short_sale_report",
+                code="72030",
+                disc_date_from="2022-01-04",
+                disc_date_to="2026-12-02",
+            )
+            before = await _call(
+                "get_markets_short_sale_report",
+                code="72030",
+                disc_date_from="2022-01-03",
+                disc_date_to="2026-12-02",
+            )
+        for result in (open_lower, before):
             assert result["collapsed"] == "latest_calc_per_reporter"
-            assert "latest calculation date" in result["note"]
+            assert "2022-01-04" in result["note"]
+        assert "collapsed" not in boundary
+
+    async def test_without_a_full_import_mark_every_answer_is_collapsed(self, mock_env):
+        """Right after the key migration the rows are still the collapsed ones."""
+        _seed_short_sale_table(mock_env["cache"], _SSR_ROWS, full_from=None)
+        covered = await _call("get_markets_short_sale_report", disc_date="2026-12-02")
+        assert covered["source"] == "cache"
+        assert covered["collapsed"] == "latest_calc_per_reporter"
+        assert "not marked complete" in covered["note"]
+        api = AsyncMock(side_effect=PlanRestrictionError("plan restriction", status_code=403))
+        with patch.object(mock_env["client"], "get_all_pages", api):
+            result = await _call(
+                "get_markets_short_sale_report",
+                calc_date="20261127",
+                disc_date_from="2026-12-01",
+                disc_date_to="2026-12-03",
+            )
+        api.assert_called_once()  # a calc_date is not proven without the mark
+        assert result["partial"] is True
 
     async def test_api_answers_are_not_marked_collapsed(self, mock_env):
         api = AsyncMock(return_value=[{"Code": "72030", "DiscDate": "2026-12-04"}])

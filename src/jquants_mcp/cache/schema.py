@@ -137,8 +137,15 @@ TIER1_TABLES: dict[str, dict[str, str]] = {
 
 BULK_TABLES: dict[str, dict[str, str]] = {
     "markets_short_sale_report": {
-        "key_columns": ("code TEXT NOT NULL, disc_date TEXT NOT NULL, reporter_name TEXT NOT NULL"),
-        "primary_key": "code, disc_date, reporter_name",
+        # calc_date (the record's CalcDate, YYYY-MM-DD) is part of the key: one
+        # reporter can disclose positions of several calculation dates on one
+        # day (bulk back-disclosures). It is a plain column, not a generated
+        # one, because SQLite does not allow generated columns in a PRIMARY KEY.
+        "key_columns": (
+            "code TEXT NOT NULL, disc_date TEXT NOT NULL, reporter_name TEXT NOT NULL, "
+            "calc_date TEXT NOT NULL"
+        ),
+        "primary_key": "code, disc_date, reporter_name, calc_date",
         "extra_columns": "",
     },
     "indices_bars_daily": {
@@ -254,7 +261,7 @@ FINS_INDEX_DDL: tuple[str, ...] = (
 # ORDER BY date, code is served without a separate sort.
 #
 # idx_mssr_disc_date serves markets_short_sale_report (PK = (code, disc_date,
-# reporter_name)): the MIN/MAX(disc_date) coverage check and the date-only
+# reporter_name, calc_date)): the MIN/MAX(disc_date) coverage check and the date-only
 # queries of get_markets_short_sale_report. The table is a bulk table that the
 # server never creates, so the index is skipped until an importer creates it.
 CROSS_SECTION_INDEX_DDL: tuple[str, ...] = (
@@ -266,6 +273,7 @@ CROSS_SECTION_INDEX_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_fs_disc_date ON fins_summary(substr(disc_date, 1, 10), code)",
     "CREATE INDEX IF NOT EXISTS idx_mssr_disc_date ON markets_short_sale_report(disc_date)",
 )
+SHORT_SALE_DISC_DATE_INDEX_DDL = CROSS_SECTION_INDEX_DDL[-1]
 
 
 def ensure_cross_section_indexes(conn: sqlite3.Connection) -> None:
@@ -626,3 +634,179 @@ def migrate_add_fwdnp_index(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA user_version = 6")
     conn.commit()
     logger.info("Migration: added fins_summary forward-NP index (user_version=6)")
+
+
+# markets_short_sale_report calc_date PRIMARY KEY (user_version 7).
+
+# CalcDate extraction expression, shared by the migration and the readers.
+SHORT_SALE_CALC_DATE_SQL = "COALESCE(substr(json_extract(data, '$.CalcDate'), 1, 10), '')"
+
+
+def short_sale_pk_has_calc_date(conn: sqlite3.Connection) -> bool | None:
+    """True/False for the table's PK, None when the table does not exist."""
+    cols = list(conn.execute("PRAGMA table_info(markets_short_sale_report)"))
+    if not cols:
+        return None
+    return any(c[1] == "calc_date" and c[5] > 0 for c in cols)
+
+
+def _bump_user_version(conn: sqlite3.Connection, version: int) -> None:
+    """Raise user_version from ``version - 1`` to ``version``; never lower or skip.
+
+    user_version is one counter shared by every migration in this module, each
+    skipping itself once the counter reaches its number. Stamping 7 on a DB
+    whose fins migrations (4-6) have not run yet would make them skip forever,
+    so the counter only moves when it is exactly one below.
+    """
+    if conn.execute("PRAGMA user_version").fetchone()[0] == version - 1:
+        conn.execute(f"PRAGMA user_version = {int(version)}")
+
+
+def migrate_short_sale_calc_date_pk(conn: sqlite3.Connection) -> None:
+    """Add ``calc_date`` to markets_short_sale_report's PRIMARY KEY (user_version 7).
+
+    The old PK ``(code, disc_date, reporter_name)`` held one report per
+    reporter, stock and disclosure date, so the importers kept only the latest
+    calculation date of a day's reports and dropped the rest (about 14% of the
+    JPX CSV's rows, mostly 2023 bulk back-disclosures). This rebuilds the table
+    with PK ``(code, disc_date, reporter_name, calc_date)``, calc_date taken
+    from the stored record's ``CalcDate``.
+
+    Whether to run is decided from the table's PK, not from user_version, so a
+    table re-created later from an older DDL is still migrated. The rebuild runs
+    in one ``BEGIN IMMEDIATE`` transaction (the PK is re-checked inside it, so
+    two processes starting together migrate once) and is rolled back on error.
+    When the write lock cannot be taken (another process is migrating) or the
+    rebuild fails with a SQLite error (rolled back), it logs a warning and
+    returns instead of failing the caller's start.
+    The bulk table is created only by importers, so an absent table is left
+    absent.
+
+    NOTE: this splits the KEY only. The dropped reports must be re-imported
+    from the source CSV to repopulate them; the importer then records the
+    completeness mark (``set_short_sale_full_history_from``), and readers
+    treat every row as possibly collapsed until it does.
+
+    Run by the server (store._init_tables), so the rebuild of the live cache
+    happens once, when the serve process restarts after a backup, and never
+    inside a daily job that writes the live cache: daily_fetch and the
+    importers run straight from the checkout (a ``git pull`` alone would
+    otherwise trigger it), and a lock wait here must not stop them.
+    gcs_export_cache also runs it, on its private export copy only, so the
+    shipped cache.db already has the new key. Importers check
+    ``short_sale_pk_has_calc_date`` and write the calc_date column only when
+    the table has it.
+    """
+    if short_sale_pk_has_calc_date(conn) is not False:
+        _bump_user_version(conn, 7)
+        conn.commit()
+        return
+
+    if conn.in_transaction:
+        conn.commit()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as e:
+        # Another process holds the write lock, most likely the same rebuild
+        # started by a sibling server process (it takes minutes on a full
+        # cache). Do not fail this process's start: the holder migrates, and
+        # the next start re-checks the PK.
+        logger.warning("Migration: markets_short_sale_report calc_date PK skipped for now (%s)", e)
+        return
+    try:
+        if short_sale_pk_has_calc_date(conn) is False:
+            logger.info("Migration: adding calc_date to markets_short_sale_report PRIMARY KEY")
+            schema = BULK_TABLES["markets_short_sale_report"]
+            conn.execute("DROP TABLE IF EXISTS markets_short_sale_report_v2")
+            conn.execute(
+                "CREATE TABLE markets_short_sale_report_v2 (\n"
+                f"    {schema['key_columns']},\n"
+                "    data TEXT NOT NULL,\n"
+                "    fetched_at REAL NOT NULL,\n"
+                f"    PRIMARY KEY ({schema['primary_key']})\n"
+                ")"
+            )
+            old_count = conn.execute("SELECT COUNT(*) FROM markets_short_sale_report").fetchone()[0]
+            conn.execute(
+                "INSERT OR IGNORE INTO markets_short_sale_report_v2 "
+                "(code, disc_date, reporter_name, calc_date, data, fetched_at) "
+                f"SELECT code, disc_date, reporter_name, {SHORT_SALE_CALC_DATE_SQL}, data, fetched_at "
+                "FROM markets_short_sale_report"
+            )
+            new_count = conn.execute(
+                "SELECT COUNT(*) FROM markets_short_sale_report_v2"
+            ).fetchone()[0]
+            conn.execute("DROP TABLE markets_short_sale_report")
+            conn.execute(
+                "ALTER TABLE markets_short_sale_report_v2 RENAME TO markets_short_sale_report"
+            )
+            conn.execute(SHORT_SALE_DISC_DATE_INDEX_DDL)
+            # The rebuilt table holds only the reports the old key kept: any
+            # completeness mark recorded before (e.g. a table re-created from an
+            # older DDL after a full import) no longer holds.
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cache_meta'"
+            ).fetchone():
+                conn.execute("DELETE FROM cache_meta WHERE key = ?", (SHORT_SALE_FULL_FROM_KEY,))
+            logger.info(
+                "Migration: markets_short_sale_report PK now includes calc_date (%d -> %d rows)",
+                old_count,
+                new_count,
+            )
+        _bump_user_version(conn, 7)
+        conn.commit()
+    except sqlite3.Error as e:
+        # A failed rebuild (disk full, I/O error) must not take the whole
+        # cache down: the old table is intact after the rollback, readers
+        # handle both keys, and the next start retries.
+        conn.rollback()
+        logger.warning("Migration: markets_short_sale_report calc_date PK failed (%s)", e)
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+# ----------------------------------------------------------------
+# cache_meta: small key/value facts about the cache's contents
+# ----------------------------------------------------------------
+
+CACHE_META_DDL = "CREATE TABLE IF NOT EXISTS cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+
+#: cache_meta key: the first disclosure date from which markets_short_sale_report
+#: holds every calculation date (written by an importer after a full import
+#: under the calc_date key). Absent: every row may be collapsed to the latest
+#: calculation date per reporter, stock and disclosure date.
+SHORT_SALE_FULL_FROM_KEY = "short_sale_report_full_from"
+
+
+def set_short_sale_full_history_from(conn: sqlite3.Connection, disc_date: str) -> None:
+    """Record that markets_short_sale_report is complete from ``disc_date`` on.
+
+    Call after a full import that wrote every calculation date under the
+    calc_date key (for the JPX CSV, its first disclosure date). Raises
+    ValueError when the table still has the old key. The caller commits.
+    """
+    if short_sale_pk_has_calc_date(conn) is not True:
+        raise ValueError("markets_short_sale_report has no calc_date key yet")
+    conn.execute(CACHE_META_DDL)
+    conn.execute(
+        "INSERT OR REPLACE INTO cache_meta (key, value) VALUES (?, ?)",
+        (SHORT_SALE_FULL_FROM_KEY, disc_date[:10]),
+    )
+
+
+def get_short_sale_full_history_from(conn: sqlite3.Connection) -> str | None:
+    """The date recorded by ``set_short_sale_full_history_from``, or None.
+
+    None also when the table does not have the calc_date key (any more): a
+    mark left from before a re-creation under the old key does not hold.
+    """
+    if short_sale_pk_has_calc_date(conn) is not True:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT value FROM cache_meta WHERE key = ?", (SHORT_SALE_FULL_FROM_KEY,)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None  # no cache_meta table
+    return str(row[0])[:10] if row and row[0] else None
