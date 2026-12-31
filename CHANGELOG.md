@@ -5,6 +5,13 @@ For entries prior to the introduction of release-please (up to v0.3.0, released 
 
 ---
 
+## [1.11.1](https://github.com/shigechika/jquants-mcp/compare/v1.11.0...v1.11.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **deps:** sync uv.lock with the jquants-api-client requirement ([#684](https://github.com/shigechika/jquants-mcp/issues/684)) ([cf517af](https://github.com/shigechika/jquants-mcp/commit/cf517af4079415d71a5cdc5b61a02be62c8dc53a))
+
 ## [1.11.0](https://github.com/shigechika/jquants-mcp/compare/v1.10.0...v1.11.0) (2026-12-30)
 
 
