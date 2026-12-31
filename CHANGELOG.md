@@ -5,6 +5,13 @@ For entries prior to the introduction of release-please (up to v0.3.0, released 
 
 ---
 
+## [1.11.2](https://github.com/shigechika/jquants-mcp/compare/v1.11.1...v1.11.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* **deps:** cap jquants-api-client below 2.8 again ([#687](https://github.com/shigechika/jquants-mcp/issues/687)) ([c8ddfa9](https://github.com/shigechika/jquants-mcp/commit/c8ddfa90c2444a30d28f31dd271cb66a1033aa05))
+
 ## [1.11.1](https://github.com/shigechika/jquants-mcp/compare/v1.11.0...v1.11.1) (2026-12-31)
 
 
