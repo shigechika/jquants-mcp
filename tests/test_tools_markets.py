@@ -1046,7 +1046,7 @@ class TestGetMarketsShortSaleReportFromTable:
         covered = await _call("get_markets_short_sale_report", disc_date="2026-12-02")
         assert covered["source"] == "cache"
         assert covered["collapsed"] == "latest_calc_per_reporter"
-        assert covered["note"].startswith("From the local cache. It holds")
+        assert "not marked complete" in covered["note"]
         api = AsyncMock(side_effect=PlanRestrictionError("plan restriction", status_code=403))
         with patch.object(mock_env["client"], "get_all_pages", api):
             result = await _call(

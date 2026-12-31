@@ -220,3 +220,22 @@ def test_short_sale_endpoint_skips_a_table_with_the_old_primary_key(tmp_path, ca
     assert "old primary key" in caplog.text
     cols = [c[1] for c in conn.execute("PRAGMA table_info(markets_short_sale_report)")]
     assert "calc_date" not in cols
+
+
+def test_dry_run_lists_short_sale_files_even_on_the_old_primary_key(tmp_path):
+    from jquants_mcp.config import Settings
+
+    conn = sqlite3.connect(str(tmp_path / "old.db"))
+    conn.execute(
+        "CREATE TABLE markets_short_sale_report ("
+        " code TEXT NOT NULL, disc_date TEXT NOT NULL, reporter_name TEXT NOT NULL,"
+        " data TEXT NOT NULL, fetched_at REAL NOT NULL,"
+        " PRIMARY KEY (code, disc_date, reporter_name))"
+    )
+    settings = Settings()
+    settings.jquants_api_key = "dummy"
+    fetcher = BulkFetcher(settings, tmp_path / "cache.db", dry_run=True)
+    calls = []
+    fetcher._api_get = lambda client, path, params: calls.append(path) or {"data": []}
+    assert fetcher.fetch_endpoint("short_sale_report", conn) == 0
+    assert calls == ["/bulk/list"]

@@ -614,11 +614,15 @@ _SHORT_SALE_COLLAPSED = "latest_calc_per_reporter"
 
 def _short_sale_collapsed_note(full_from: str | None) -> str:
     """The note of a collapsed table answer."""
-    scope = f"Before {full_from} it" if full_from else "It"
+    if full_from:
+        return (
+            f"From the local cache. Before {full_from} it holds one report per "
+            "reporter, stock and disclosure date (the latest calculation date); "
+            "earlier calculation dates disclosed on the same day are not included."
+        )
     return (
-        f"From the local cache. {scope} holds one report per reporter, stock and "
-        "disclosure date (the latest calculation date); earlier calculation dates "
-        "disclosed on the same day are not included."
+        "From the local cache, which is not marked complete: reports of earlier "
+        "calculation dates disclosed on the same day may be missing."
     )
 
 
@@ -818,9 +822,12 @@ def _short_sale_table_answer(
             "disc_date_from": query["disc_date_from"] or span[0],
             "disc_date_to": query["disc_date_to"] or span[1],
         }
+    # The mark is read BEFORE the rows: an import that completes in between
+    # then only makes the answer conservatively collapsed, never certifies
+    # rows read before it finished.
+    full_from = cache.get_short_sale_report_full_from()
     rows = cache.get_short_sale_report_rows(**query, limit=_SHORT_SALE_TABLE_MAX_ROWS + 1)
     result: dict[str, Any] = {"source": "cache"}
-    full_from = cache.get_short_sale_report_full_from()
     if full_from is None or (query["disc_date_from"] or span[0]) < full_from:
         result.update(collapsed=_SHORT_SALE_COLLAPSED, note=_short_sale_collapsed_note(full_from))
     if len(rows) > _SHORT_SALE_TABLE_MAX_ROWS:

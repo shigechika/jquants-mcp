@@ -273,6 +273,7 @@ CROSS_SECTION_INDEX_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_fs_disc_date ON fins_summary(substr(disc_date, 1, 10), code)",
     "CREATE INDEX IF NOT EXISTS idx_mssr_disc_date ON markets_short_sale_report(disc_date)",
 )
+SHORT_SALE_DISC_DATE_INDEX_DDL = CROSS_SECTION_INDEX_DDL[-1]
 
 
 def ensure_cross_section_indexes(conn: sqlite3.Connection) -> None:
@@ -636,9 +637,6 @@ def migrate_add_fwdnp_index(conn: sqlite3.Connection) -> None:
 
 
 # markets_short_sale_report calc_date PRIMARY KEY (user_version 7).
-SHORT_SALE_DISC_DATE_INDEX_DDL = (
-    "CREATE INDEX IF NOT EXISTS idx_mssr_disc_date ON markets_short_sale_report(disc_date)"
-)
 
 # CalcDate extraction expression, shared by the migration and the readers.
 SHORT_SALE_CALC_DATE_SQL = "COALESCE(substr(json_extract(data, '$.CalcDate'), 1, 10), '')"
@@ -798,7 +796,13 @@ def set_short_sale_full_history_from(conn: sqlite3.Connection, disc_date: str) -
 
 
 def get_short_sale_full_history_from(conn: sqlite3.Connection) -> str | None:
-    """The date recorded by ``set_short_sale_full_history_from``, or None."""
+    """The date recorded by ``set_short_sale_full_history_from``, or None.
+
+    None also when the table does not have the calc_date key (any more): a
+    mark left from before a re-creation under the old key does not hold.
+    """
+    if short_sale_pk_has_calc_date(conn) is not True:
+        return None
     try:
         row = conn.execute(
             "SELECT value FROM cache_meta WHERE key = ?", (SHORT_SALE_FULL_FROM_KEY,)

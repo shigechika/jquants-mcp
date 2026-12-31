@@ -38,6 +38,7 @@ from jquants_mcp.cache.schema import (  # noqa: E402
     migrate_add_fins_indexes,
     migrate_add_fwdnp_index,
     migrate_short_sale_calc_date_pk,
+    short_sale_pk_has_calc_date,
     migrate_split_fins_pk,
 )
 
@@ -175,6 +176,13 @@ def _ensure_indexes(db_path: Path) -> None:
         # The export copy is private to this run, so rebuilding its short-sale
         # table here is safe; Cloud Run instances then start on the new key.
         migrate_short_sale_calc_date_pk(conn)
+        if short_sale_pk_has_calc_date(conn) is False:
+            # The rebuild failed (it rolls back and logs). The export goes on:
+            # the old key is what was published before, and readers handle it.
+            logger.error(
+                "markets_short_sale_report still has the old key in the export; "
+                "servers will retry the calc_date migration on start"
+            )
         ensure_cross_section_indexes(conn)
     finally:
         conn.close()

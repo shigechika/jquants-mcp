@@ -404,3 +404,17 @@ class TestShortSaleFullHistoryMark:
         conn.commit()
         migrate_short_sale_calc_date_pk(conn)
         assert get_short_sale_full_history_from(conn) is None
+
+
+def test_a_mark_on_an_old_key_table_is_not_trusted():
+    from jquants_mcp.cache.schema import (
+        CACHE_META_DDL,
+        SHORT_SALE_FULL_FROM_KEY,
+        get_short_sale_full_history_from,
+    )
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(TestMigrateShortSaleCalcDatePk._OLD_DDL)
+    conn.execute(CACHE_META_DDL)
+    conn.execute("INSERT INTO cache_meta VALUES (?, ?)", (SHORT_SALE_FULL_FROM_KEY, "2022-01-04"))
+    assert get_short_sale_full_history_from(conn) is None

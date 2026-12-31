@@ -308,7 +308,11 @@ class BulkFetcher:
         # Ensure the destination table exists.
         conn.execute(TABLE_DDL[table])
         conn.commit()
-        if table == "markets_short_sale_report" and short_sale_pk_has_calc_date(conn) is False:
+        if (
+            not self._dry_run
+            and table == "markets_short_sale_report"
+            and short_sale_pk_has_calc_date(conn) is False
+        ):
             # The old (code, disc_date, reporter_name) table has no calc_date
             # column. The server rebuilds it on start
             # (migrate_short_sale_calc_date_pk); this script does not.
