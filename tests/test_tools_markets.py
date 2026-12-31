@@ -672,8 +672,13 @@ class TestGetMarketsShortSaleReport:
             assert mock_fn.call_count == 1
 
 
-def _seed_short_sale_table(cache: CacheStore, records: list[dict] | None) -> None:
-    """Create markets_short_sale_report as the JPX importer does, and insert records."""
+def _seed_short_sale_table(
+    cache: CacheStore, records: list[dict] | None, full_from: str | None = "2022-01-04"
+) -> None:
+    """Create markets_short_sale_report as the JPX importer does, and insert records.
+
+    ``full_from`` is the completeness mark a full import records (None: none).
+    """
     import json
     import time
 
@@ -697,6 +702,10 @@ def _seed_short_sale_table(cache: CacheStore, records: list[dict] | None) -> Non
                 time.time(),
             ),
         )
+    if full_from:
+        from jquants_mcp.cache.schema import set_short_sale_full_history_from
+
+        set_short_sale_full_history_from(conn, full_from)
     conn.commit()
 
 
@@ -1030,6 +1039,24 @@ class TestGetMarketsShortSaleReportFromTable:
             assert result["collapsed"] == "latest_calc_per_reporter"
             assert "2022-01-04" in result["note"]
         assert "collapsed" not in boundary
+
+    async def test_without_a_full_import_mark_every_answer_is_collapsed(self, mock_env):
+        """Right after the key migration the rows are still the collapsed ones."""
+        _seed_short_sale_table(mock_env["cache"], _SSR_ROWS, full_from=None)
+        covered = await _call("get_markets_short_sale_report", disc_date="2026-12-02")
+        assert covered["source"] == "cache"
+        assert covered["collapsed"] == "latest_calc_per_reporter"
+        assert covered["note"].startswith("From the local cache. It holds")
+        api = AsyncMock(side_effect=PlanRestrictionError("plan restriction", status_code=403))
+        with patch.object(mock_env["client"], "get_all_pages", api):
+            result = await _call(
+                "get_markets_short_sale_report",
+                calc_date="20261127",
+                disc_date_from="2026-12-01",
+                disc_date_to="2026-12-03",
+            )
+        api.assert_called_once()  # a calc_date is not proven without the mark
+        assert result["partial"] is True
 
     async def test_api_answers_are_not_marked_collapsed(self, mock_env):
         api = AsyncMock(return_value=[{"Code": "72030", "DiscDate": "2026-12-04"}])

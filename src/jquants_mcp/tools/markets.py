@@ -259,9 +259,10 @@ def register(
 
         Answered from the local cache (source="cache") when it holds every
         business day of a bounded disclosure date range; otherwise from the
-        API. Before 2022-01-04 the cache keeps one report per reporter, stock
-        and disclosure date (the latest calculation date); answers reaching
-        before that date carry collapsed="latest_calc_per_reporter" and a note.
+        API. Before the cache's full-history date (2022-01-04 for the JPX CSV
+        import) it keeps one report per reporter, stock and disclosure date
+        (the latest calculation date); answers reaching before that date carry
+        collapsed="latest_calc_per_reporter" and a note.
         A cached answer holds at most
         10,000 rows; truncated=true means it was cut there (narrow the range or
         give a code). partial=true: rows may be missing (the API failed and the
@@ -599,23 +600,26 @@ _SHORT_SALE_ENDPOINT = "/markets/short-sale-report"
 #: disclosure date, so this is roughly a month of every stock's reports.
 _SHORT_SALE_TABLE_MAX_ROWS = 10_000
 
-#: First disclosure date of the JPX CSV the importer reads. From this date the
-#: table holds every calculation date a reporter disclosed on a day. Rows before
-#: it came from the J-Quants API under the old (code, disc_date, reporter_name)
-#: key, which kept only the latest CalcDate per reporter, stock and disclosure
-#: date; those dropped reports cannot be restored.
-SHORT_SALE_FULL_HISTORY_FROM = "2022-01-04"
-
-#: Marks a table answer whose disclosure range reaches before
-#: SHORT_SALE_FULL_HISTORY_FROM: there, reports of earlier calculation dates
-#: disclosed on the same day (bulk back-disclosures) are missing, so the answer
-#: is not the full API set.
+#: Marks a table answer whose disclosure range reaches before the table's
+#: full-history date (``CacheStore.get_short_sale_report_full_from``; with no
+#: such date, every answer). Before it, rows came under the old
+#: (code, disc_date, reporter_name) key, which kept only the latest CalcDate per
+#: reporter, stock and disclosure date, so reports of earlier calculation dates
+#: disclosed on the same day (bulk back-disclosures) are missing and the answer
+#: is not the full API set. For the JPX CSV importer the date is the CSV's
+#: first disclosure date (2022-01-04); earlier rows came from the J-Quants API
+#: and cannot be restored.
 _SHORT_SALE_COLLAPSED = "latest_calc_per_reporter"
-_SHORT_SALE_COLLAPSED_NOTE = (
-    f"From the local cache. Before {SHORT_SALE_FULL_HISTORY_FROM} it holds one "
-    "report per reporter, stock and disclosure date (the latest calculation "
-    "date); earlier calculation dates disclosed on the same day are not included."
-)
+
+
+def _short_sale_collapsed_note(full_from: str | None) -> str:
+    """The note of a collapsed table answer."""
+    scope = f"Before {full_from} it" if full_from else "It"
+    return (
+        f"From the local cache. {scope} holds one report per reporter, stock and "
+        "disclosure date (the latest calculation date); earlier calculation dates "
+        "disclosed on the same day are not included."
+    )
 
 
 async def _get_short_sale_report(
@@ -723,14 +727,17 @@ def _short_sale_table_covers(cache: CacheStore, query: dict[str, str | None]) ->
     - a range without an upper bound: disclosures newer than the last import
       may exist;
     - a range without a lower bound on a plan without a retention floor;
-    - a ``calc_date`` before ``SHORT_SALE_FULL_HISTORY_FROM``: such a position
-      can be disclosed before that date, where the table kept only the latest
-      calculation date per reporter, stock and disclosure date. (From that
-      date every calculation date is a row; ``calc_date`` also bounds the
-      disclosure range from below.)
+    - a ``calc_date`` before the table's full-history date
+      (``CacheStore.get_short_sale_report_full_from``), or any ``calc_date``
+      when no such date is recorded: such a position can be disclosed where
+      the table kept only the latest calculation date per reporter, stock and
+      disclosure date. (From that date every calculation date is a row;
+      ``calc_date`` also bounds the disclosure range from below.)
     """
-    if query["calc_date"] and query["calc_date"] < SHORT_SALE_FULL_HISTORY_FROM:
-        return False
+    if query["calc_date"]:
+        full_from = cache.get_short_sale_report_full_from()
+        if full_from is None or query["calc_date"] < full_from:
+            return False
     lo, hi = query["disc_date_from"], query["disc_date_to"]
     if not hi:
         return False
@@ -798,9 +805,10 @@ def _short_sale_table_answer(
     table's span, and every answer is capped at ``_SHORT_SALE_TABLE_MAX_ROWS``
     rows (the earliest in disclosure date order). A capped answer carries
     ``truncated: True`` and ``partial: True``; narrow the range or give a code
-    to get the rest. An answer whose disclosure range starts before
-    ``SHORT_SALE_FULL_HISTORY_FROM`` (an open lower side counts as the
-    table's first date) carries ``collapsed`` and ``note``: there the table
+    to get the rest. An answer whose disclosure range starts before the
+    table's full-history date (an open lower side counts as the table's first
+    date; with no recorded date, every answer) carries ``collapsed`` and
+    ``note``: there the table
     holds the latest calculation per reporter, stock and disclosure date, not
     every report the API lists.
     """
@@ -812,8 +820,9 @@ def _short_sale_table_answer(
         }
     rows = cache.get_short_sale_report_rows(**query, limit=_SHORT_SALE_TABLE_MAX_ROWS + 1)
     result: dict[str, Any] = {"source": "cache"}
-    if (query["disc_date_from"] or span[0]) < SHORT_SALE_FULL_HISTORY_FROM:
-        result.update(collapsed=_SHORT_SALE_COLLAPSED, note=_SHORT_SALE_COLLAPSED_NOTE)
+    full_from = cache.get_short_sale_report_full_from()
+    if full_from is None or (query["disc_date_from"] or span[0]) < full_from:
+        result.update(collapsed=_SHORT_SALE_COLLAPSED, note=_short_sale_collapsed_note(full_from))
     if len(rows) > _SHORT_SALE_TABLE_MAX_ROWS:
         rows = rows[:_SHORT_SALE_TABLE_MAX_ROWS]
         result.update(truncated=True, partial=True)

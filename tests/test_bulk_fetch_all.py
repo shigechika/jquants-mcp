@@ -216,7 +216,7 @@ def test_short_sale_endpoint_skips_a_table_with_the_old_primary_key(tmp_path, ca
         " PRIMARY KEY (code, disc_date, reporter_name))"
     )
     with caplog.at_level("ERROR"):
-        assert _make_fetcher(tmp_path).fetch_endpoint("short_sale_report", conn) == 0
+        assert _make_fetcher(tmp_path).fetch_endpoint("short_sale_report", conn) == -1
     assert "old primary key" in caplog.text
     cols = [c[1] for c in conn.execute("PRAGMA table_info(markets_short_sale_report)")]
     assert "calc_date" not in cols

@@ -37,6 +37,7 @@ from jquants_mcp.cache.schema import (  # noqa: E402
     ensure_cross_section_indexes,
     migrate_add_fins_indexes,
     migrate_add_fwdnp_index,
+    migrate_short_sale_calc_date_pk,
     migrate_split_fins_pk,
 )
 
@@ -171,6 +172,9 @@ def _ensure_indexes(db_path: Path) -> None:
         migrate_add_fins_indexes(conn)
         migrate_split_fins_pk(conn)
         migrate_add_fwdnp_index(conn)
+        # The export copy is private to this run, so rebuilding its short-sale
+        # table here is safe; Cloud Run instances then start on the new key.
+        migrate_short_sale_calc_date_pk(conn)
         ensure_cross_section_indexes(conn)
     finally:
         conn.close()

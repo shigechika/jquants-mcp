@@ -317,7 +317,7 @@ class BulkFetcher:
                 "once to migrate it, then rerun (skipped)",
                 table,
             )
-            return 0
+            return -1  # a failure: main() counts rows < 0 as errors
 
         with httpx.Client(
             base_url=self._base_url,

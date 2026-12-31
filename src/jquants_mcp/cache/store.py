@@ -26,6 +26,8 @@ from jquants_mcp.cache.schema import (
     generate_ddl,
     migrate_add_fins_indexes,
     migrate_add_fwdnp_index,
+    SHORT_SALE_CALC_DATE_SQL as _SHORT_SALE_CALC_DATE_SQL,
+    get_short_sale_full_history_from,
     migrate_short_sale_calc_date_pk,
     migrate_split_fins_pk,
     migrate_drop_plan,
@@ -2292,6 +2294,19 @@ class CacheStore:
     # markets_short_sale_report (bulk table, filled from the JPX CSV)
     # ----------------------------------------------------------------
 
+    def get_short_sale_report_full_from(self) -> str | None:
+        """First disclosure date from which the table holds every calculation date.
+
+        None until an importer recorded a full import under the calc_date key
+        (``schema.set_short_sale_full_history_from``): until then every row may
+        be collapsed to the latest calculation date per reporter, stock and
+        disclosure date.
+        """
+        conn = self._ensure_connection()
+        if conn is None:
+            return None
+        return get_short_sale_full_history_from(conn)
+
     def get_short_sale_report_disc_range(self) -> tuple[str, str] | None:
         """Return ``(MIN, MAX)`` of ``disc_date`` in ``markets_short_sale_report``.
 
@@ -2371,7 +2386,7 @@ class CacheStore:
 
         Dates are ``YYYY-MM-DD``; ``code`` is the 5-digit code. The plan's date
         window is applied to ``disc_date`` as in ``get_rows``. ``calc_date``
-        matches the key column (the record's ``CalcDate`` date part). Rows are
+        matches the record's ``CalcDate`` date part. Rows are
         ordered by (disc_date, code, reporter_name, calc_date). Returns an
         empty list when the table is absent.
 
@@ -2390,12 +2405,15 @@ class CacheStore:
         where, params = _build_where_clause(
             key_filter, self._effective_plan(), "disc_date", disc_date_from, disc_date_to
         )
+        # CalcDate is read from the record, not the calc_date column, so the
+        # query also works on a table that still has the old key (migration
+        # deferred because another process held the write lock).
         if calc_date:
-            where += " AND calc_date = ?"
+            where += f" AND {_SHORT_SALE_CALC_DATE_SQL} = ?"
             params.append(calc_date)
         sql = (
             f"SELECT data FROM markets_short_sale_report WHERE {where} "
-            "ORDER BY disc_date, code, reporter_name, calc_date"
+            f"ORDER BY disc_date, code, reporter_name, {_SHORT_SALE_CALC_DATE_SQL}"
         )
         if limit is not None:
             sql += " LIMIT ?"

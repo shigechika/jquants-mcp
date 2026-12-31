@@ -317,17 +317,14 @@ class TestMigrateShortSaleCalcDatePk:
         assert "calc_date" in self._pk(conn)
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
 
-    def test_a_failed_rebuild_is_rolled_back(self, monkeypatch):
-        import sqlite3
-
-        import pytest
-
+    def test_a_failed_rebuild_is_rolled_back_without_raising(self, monkeypatch, caplog):
         from jquants_mcp.cache import schema
 
         conn = self._old_table()
         monkeypatch.setattr(schema, "SHORT_SALE_DISC_DATE_INDEX_DDL", "CREATE INDEX broken")
-        with pytest.raises(sqlite3.OperationalError):
+        with caplog.at_level("WARNING"):
             schema.migrate_short_sale_calc_date_pk(conn)
+        assert "calc_date PK failed" in caplog.text
         assert self._pk(conn) == ["code", "disc_date", "reporter_name"]
         assert conn.execute("SELECT COUNT(*) FROM markets_short_sale_report").fetchone()[0] == 3
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
@@ -361,3 +358,49 @@ def test_short_sale_migration_returns_when_another_process_holds_the_lock(tmp_pa
     migrate_short_sale_calc_date_pk(conn)
     pk = [c[1] for c in conn.execute("PRAGMA table_info(markets_short_sale_report)") if c[5]]
     assert "calc_date" in pk
+
+
+class TestShortSaleFullHistoryMark:
+    def test_set_and_get(self):
+        from jquants_mcp.cache.schema import (
+            BULK_TABLES,
+            generate_ddl,
+            get_short_sale_full_history_from,
+            set_short_sale_full_history_from,
+        )
+
+        conn = sqlite3.connect(":memory:")
+        assert get_short_sale_full_history_from(conn) is None
+        conn.execute(
+            generate_ddl("markets_short_sale_report", BULK_TABLES["markets_short_sale_report"])
+        )
+        set_short_sale_full_history_from(conn, "2022-01-04 00:00:00")
+        conn.commit()
+        assert get_short_sale_full_history_from(conn) == "2022-01-04"
+
+    def test_refused_on_the_old_key(self):
+        import pytest
+
+        from jquants_mcp.cache.schema import set_short_sale_full_history_from
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute(TestMigrateShortSaleCalcDatePk._OLD_DDL)
+        with pytest.raises(ValueError):
+            set_short_sale_full_history_from(conn, "2022-01-04")
+
+    def test_migration_clears_a_stale_mark(self):
+        from jquants_mcp.cache.schema import (
+            CACHE_META_DDL,
+            SHORT_SALE_FULL_FROM_KEY,
+            get_short_sale_full_history_from,
+            migrate_short_sale_calc_date_pk,
+        )
+
+        conn = TestMigrateShortSaleCalcDatePk()._old_table()
+        conn.execute(CACHE_META_DDL)
+        conn.execute(
+            "INSERT INTO cache_meta VALUES (?, ?)", (SHORT_SALE_FULL_FROM_KEY, "2022-01-04")
+        )
+        conn.commit()
+        migrate_short_sale_calc_date_pk(conn)
+        assert get_short_sale_full_history_from(conn) is None

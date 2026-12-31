@@ -2865,3 +2865,39 @@ class TestExpectedTradingDays:
         lo = (date.today() - timedelta(days=7)).isoformat()
         assert cache.expected_trading_days(lo, date.today().isoformat()) == []
         cache.close()
+
+
+def test_short_sale_rows_are_read_from_a_table_with_the_old_key(cache_store: CacheStore):
+    """A deferred migration leaves the old key: reads (and calc_date filters) still work."""
+    conn = cache_store._ensure_connection()
+    conn.execute(
+        "CREATE TABLE markets_short_sale_report ("
+        " code TEXT NOT NULL, disc_date TEXT NOT NULL, reporter_name TEXT NOT NULL,"
+        " data TEXT NOT NULL, fetched_at REAL NOT NULL,"
+        " PRIMARY KEY (code, disc_date, reporter_name))"
+    )
+    conn.executemany(
+        "INSERT INTO markets_short_sale_report VALUES (?, ?, ?, ?, ?)",
+        [
+            (
+                "72030",
+                "2026-12-02",
+                "A",
+                json.dumps({"Code": "72030", "CalcDate": "2026-11-30"}),
+                1.0,
+            ),
+            (
+                "72030",
+                "2026-12-02",
+                "B",
+                json.dumps({"Code": "72030", "CalcDate": "2026-11-27"}),
+                1.0,
+            ),
+        ],
+    )
+    conn.commit()
+    rows = cache_store.get_short_sale_report_rows(code="72030")
+    assert [r["CalcDate"] for r in rows] == ["2026-11-30", "2026-11-27"]
+    rows = cache_store.get_short_sale_report_rows(code="72030", calc_date="2026-11-27")
+    assert [r["CalcDate"] for r in rows] == ["2026-11-27"]
+    assert cache_store.get_short_sale_report_full_from() is None
