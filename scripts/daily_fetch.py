@@ -439,13 +439,14 @@ def _earnings_sweep_dates(today: datetime, back: int, ahead: int) -> list[str]:
     return dates
 
 
-def _earnings_api_call(cli: jquantsapi.ClientV2, date_iso: str, *, max_retries: int = 5):
-    """Paced, 429-retrying single-day scheduled_date= call.
+def _call_with_429_retry(
+    call: Callable[[], Any], label: str, *, base_wait: float, max_retries: int = 5
+) -> Any:
+    """Run ``call``, backing off when a 429 survives jquantsapi's own retries.
 
     jquantsapi's own retry (urllib3.Retry(total=3, status_forcelist=[429,...]))
     has no backoff_factor and does not actually avoid a 429 storm — see the
-    EARNINGS_SWEEP_MIN_INTERVAL_S comment. This wrapper paces every call and,
-    on a 429 that survives jquantsapi's built-in retries, backs off further.
+    EARNINGS_SWEEP_MIN_INTERVAL_S comment.
 
     When jquantsapi's own retry is itself exhausted by a sustained 429 storm,
     requests raises ``RetryError`` with ``response=None`` (verified against
@@ -453,14 +454,18 @@ def _earnings_api_call(cli: jquantsapi.ClientV2, date_iso: str, *, max_retries: 
     attach), not the ``HTTPError(response=...)`` shape a plain status-code
     check expects. That case is treated as retryable too, just without a
     Retry-After header to read.
+
+    Args:
+        call: The API call
+        label: What is being fetched, for the log
+        base_wait: First wait in seconds, doubled each time (Retry-After wins)
+        max_retries: Attempts in total; the last failure is raised
     """
-    date_ymd = date_iso.replace("-", "")
-    time.sleep(EARNINGS_SWEEP_MIN_INTERVAL_S)
     for attempt in range(max_retries):
         try:
-            return cli.get_fin_earnings_date(scheduled_date_yyyymmdd=date_ymd)
+            return call()
         except Exception as e:  # noqa: BLE001 — duck-typed HTTP status below; any
-            # other failure is retried the same way since jquantsapi's own
+            # other failure is raised the same way since jquantsapi's own
             # exception types are not part of its stable import surface.
             status = getattr(getattr(e, "response", None), "status_code", None)
             retryable = status == 429 or type(e).__name__ == "RetryError"
@@ -477,14 +482,26 @@ def _earnings_api_call(cli: jquantsapi.ClientV2, date_iso: str, *, max_retries: 
                 except ValueError:
                     pass  # Retry-After can be HTTP-date formatted (RFC 9110)
             if wait is None:
-                wait = EARNINGS_SWEEP_MIN_INTERVAL_S * (2**attempt)
+                wait = base_wait * (2**attempt)
             print(
-                f"  {date_iso}: {status or 'retry exhausted'}, retrying in {wait:.1f}s "
+                f"  {label}: {status or 'retry exhausted'}, retrying in {wait:.1f}s "
                 f"(attempt {attempt + 1}/{max_retries})"
             )
             # This sleep also serves as the pacing delay before the next
             # attempt — no separate pacing sleep is added per retry.
             time.sleep(wait)
+
+
+def _earnings_api_call(cli: jquantsapi.ClientV2, date_iso: str, *, max_retries: int = 5):
+    """Paced, 429-retrying single-day scheduled_date= call."""
+    date_ymd = date_iso.replace("-", "")
+    time.sleep(EARNINGS_SWEEP_MIN_INTERVAL_S)
+    return _call_with_429_retry(
+        lambda: cli.get_fin_earnings_date(scheduled_date_yyyymmdd=date_ymd),
+        date_iso,
+        base_wait=EARNINGS_SWEEP_MIN_INTERVAL_S,
+        max_retries=max_retries,
+    )
 
 
 def _earnings_date_cache_key(date_key: str) -> str:
@@ -881,7 +898,8 @@ def fetch_margin_interest(
         "markets_margin_interest",
         "margin-interest",
         plan,
-        days=backfill_days or MARGIN_CATCHUP_DAYS,
+        # A backfill of N days starts at today - N, as _run_backfill's other ranges do
+        days=backfill_days + 1 if backfill_days else MARGIN_CATCHUP_DAYS,
         min_day_rows=MARGIN_MIN_DAY_ROWS,
         resume=backfill_days is None,
         # 2.8 parses PubDate into a Timestamp; the API and older rows have a plain date
@@ -1061,6 +1079,14 @@ def populate_screener_results(conn: sqlite3.Connection) -> int:
     return written
 
 
+# Day-by-day sweeps (valuation, margin interest). A normal run asks a few days
+# and is not paced on paid plans; a long backfill or resume is, because a
+# sequential sweep at 0.4s spacing tripped a 429 after ~30 requests. The backoff
+# adds up to more than the one-minute rate window.
+SWEEP_UNPACED_CALLS = 10
+SWEEP_INTERVAL_SECONDS = 1.5
+SWEEP_BACKOFF_SECONDS = 5
+SWEEP_MAX_CONSECUTIVE_ERRORS = 3
 # Days of margin-interest deliveries a normal run covers at least
 MARGIN_CATCHUP_DAYS = 10
 # Same meaning as VALUATION_MIN_DAY_ROWS below (~4,270 issues a day)
@@ -1109,7 +1135,8 @@ def _fetch_daily_cross_sections(
         date_columns: Non-key columns to store as YYYY-MM-DD
 
     Returns:
-        Number of inserted rows. A failed call raises: the caller reports the step.
+        Number of inserted rows. A failed day does not stop the others, but
+        raises at the end so the caller reports the step.
     """
     end = _jst_today()
     if plan == "free":
@@ -1139,26 +1166,54 @@ def _fetch_daily_cross_sections(
             f" run --{flag} --backfill N to fill it"
         )
 
+    pending = [
+        day
+        for day in (start + timedelta(days=n) for n in range((end - start).days + 1))
+        if day.weekday() < 5 and day.isoformat() not in have
+    ]
+    if plan == "free":
+        interval = FREE_REQUEST_INTERVAL_SECONDS  # 5 requests a minute
+    elif len(pending) > SWEEP_UNPACED_CALLS:
+        interval = SWEEP_INTERVAL_SECONDS
+    else:
+        interval = 0
+
     total = 0
-    calls = 0
-    day = start
-    while day <= end:
-        if day.weekday() < 5 and day.isoformat() not in have:
-            if calls and plan == "free":
-                # Free allows 5 requests a minute; stay under it across the sweep
-                time.sleep(FREE_REQUEST_INTERVAL_SECONDS)
-            calls += 1
-            df = method(date_yyyymmdd=day.strftime("%Y%m%d"))
-            if df is not None and len(df) > 0:
-                rows = [_sanitize_row(r.to_dict()) for _, r in df.iterrows()]
-                for row in rows:
-                    for col in date_columns:
-                        if row.get(col) is not None:
-                            row[col] = str(row[col])[:10]
-                n = _store_tier1(conn, table, rows, [("Code", "code"), ("Date", "date")])
-                print(f"  {day.isoformat()}: {n} rows")
-                total += n
-        day += timedelta(days=1)
+    failed: list[str] = []
+    consecutive_errors = 0
+    last_error: Exception | None = None
+    for i, day in enumerate(pending):
+        if i and interval:
+            time.sleep(interval)
+        try:
+            df = _call_with_429_retry(
+                lambda: method(date_yyyymmdd=day.strftime("%Y%m%d")),
+                day.isoformat(),
+                base_wait=max(interval, SWEEP_BACKOFF_SECONDS),
+            )
+        except Exception as e:  # noqa: BLE001 — one bad day must not hide the newer ones
+            print(f"  {day.isoformat()}: error: {e}")
+            failed.append(day.isoformat())
+            last_error = e
+            consecutive_errors += 1
+            if consecutive_errors >= SWEEP_MAX_CONSECUTIVE_ERRORS:
+                print(f"  stopping after {consecutive_errors} consecutive errors")
+                break
+            continue
+        consecutive_errors = 0
+        if df is not None and len(df) > 0:
+            rows = [_sanitize_row(r.to_dict()) for _, r in df.iterrows()]
+            for row in rows:
+                for col in date_columns:
+                    if row.get(col) is not None:
+                        row[col] = str(row[col])[:10]
+            n = _store_tier1(conn, table, rows, [("Code", "code"), ("Date", "date")])
+            print(f"  {day.isoformat()}: {n} rows")
+            total += n
+    if failed:
+        raise RuntimeError(
+            f"{table}: stored {total} rows, failed for {', '.join(failed)}"
+        ) from last_error
     return total
 
 
