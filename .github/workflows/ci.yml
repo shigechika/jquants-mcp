@@ -102,15 +102,40 @@ jobs:
       - if: steps.sync.outcome == 'success'
         run: uv run pytest -v
 
+  # The unit tests mock jquantsapi, so they cannot notice a client release that
+  # changes a signature or a return shape (2.8.0 did both). This runs every
+  # daily_fetch.py call against the real client with the network stubbed: the
+  # oldest version the `fetch` extra allows, and the newest on PyPI, which is
+  # what an uncapped `pip install "jquants-mcp[fetch]"` resolves to.
+  client-contract:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        client: ["jquants-api-client==2.7.0", "jquants-api-client"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # hatch-vcs needs full history for version
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-suffix: client-contract
+      - run: uv sync --dev --extra fetch --python 3.13
+      - run: uv pip install --upgrade "${{ matrix.client }}"
+      - run: uv run --no-sync pytest -v tests/test_client_contract.py
+        env:
+          JQUANTS_CLIENT_CONTRACT: "1"
+
   # Version-free required status check for the branch ruleset. The matrix
   # legs above are named after their Python version, so binding the ruleset
   # to them meant editing it on every Python bump; bind it to this job instead.
-  # `needs.test.result` is "success" only when every matrix leg succeeded.
+  # A `needs.*.result` is "success" only when every matrix leg succeeded.
   test-ok:
     if: always()
-    needs: [test]
+    needs: [test, client-contract]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - if: needs.test.result != 'success'
+      - if: needs.test.result != 'success' || needs.client-contract.result != 'success'
         run: exit 1

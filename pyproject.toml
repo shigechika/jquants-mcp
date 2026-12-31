@@ -54,12 +54,9 @@ fetch = [
     # missing the native ROE field and validators.py's ROE resolution
     # (see its docstring, #565) silently falls back to a less precise
     # EPS/BPS approximation on older resolves. Raised to >=2.7.0 for
-    # get_eq_valuation (#628). Capped <2.8: 2.8.0 makes get_mkt_margin_interest
-    # raise ValueError for code-less from/to calls and changes its columns,
-    # which daily_fetch's margin ingestion still relies on. Dependabot ignores
-    # >=2.8 (.github/dependabot.yml): the tests mock jquantsapi, so CI stays
-    # green when this cap is widened.
-    "jquants-api-client>=2.7.0,<2.8",
+    # get_eq_valuation (#628). No upper cap: CI's client-contract job runs
+    # daily_fetch's calls against both this floor and the newest release.
+    "jquants-api-client>=2.7.0",
 ]
 [project.scripts]
 jquants-mcp = "jquants_mcp.cli:main"
