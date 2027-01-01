@@ -904,6 +904,7 @@ def fetch_margin_interest(
         resume=backfill_days is None,
         # 2.8 parses PubDate into a Timestamp; the API and older rows have a plain date
         date_columns=("PubDate",),
+        skip_when_not_subscribed=True,
     )
 
 
@@ -1119,6 +1120,7 @@ def _fetch_daily_cross_sections(
     min_day_rows: int,
     resume: bool = False,
     date_columns: tuple[str, ...] = (),
+    skip_when_not_subscribed: bool = False,
 ) -> int:
     """Fill a (code, date) table with one date-wide call per missing weekday.
 
@@ -1133,12 +1135,13 @@ def _fetch_daily_cross_sections(
         resume: Extend the window back to the day after the latest full one, so
             a run after a long outage closes the gap by itself
         date_columns: Non-key columns to store as YYYY-MM-DD
+        skip_when_not_subscribed: For an endpoint above the Free plan: when
+            the first call of the sweep is refused with a 403, end the sweep
+            without failing the step
 
     Returns:
         Number of inserted rows. A failed day does not stop the others, but
-        raises at the end so the caller reports the step. A 403 (the
-        subscription does not cover the endpoint) ends the sweep without
-        failing the step.
+        raises at the end so the caller reports the step.
     """
     end = _jst_today()
     if plan == "free":
@@ -1194,11 +1197,13 @@ def _fetch_daily_cross_sections(
                 base_wait=max(interval, SWEEP_BACKOFF_SECONDS),
             )
         except Exception as e:  # noqa: BLE001 — one bad day must not hide the newer ones
-            if getattr(getattr(e, "response", None), "status_code", None) == 403:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if skip_when_not_subscribed and status == 403 and i == 0:
                 # The subscription does not cover this endpoint. A cache can be
                 # configured for a higher plan than the API key has (its rows
                 # then come from another importer), so this is not a failure,
-                # and asking for the remaining days would only repeat it.
+                # and asking for the remaining days would only repeat it. A 403
+                # after an answered or failed day is a real error instead.
                 print(f"  {day.isoformat()}: not available on this subscription (403), skipping")
                 break
             print(f"  {day.isoformat()}: error: {e}")
