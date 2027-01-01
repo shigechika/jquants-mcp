@@ -1686,3 +1686,100 @@ class TestFetchValuation:
         assert daily_fetch.ENDPOINT_MIN_PLAN["valuation"] == "free"
         assert "valuation" in daily_fetch.FETCH_REGISTRY
         assert "equities_valuation" in daily_fetch._DAILY_FETCH_TABLES
+
+
+class TestFetchMarginInterest:
+    """fetch_margin_interest: one date-wide call per missing weekday."""
+
+    @pytest.fixture(autouse=True)
+    def _frozen_today(self, monkeypatch):
+        # Wed 2026-08-19 in JST; one stored row counts as a full day
+        monkeypatch.setattr(daily_fetch, "_jst_today", lambda: _FrozenToday.today().date())
+        monkeypatch.setattr(daily_fetch, "MARGIN_MIN_DAY_ROWS", 1)
+        self.sleeps: list[float] = []
+        monkeypatch.setattr(daily_fetch.time, "sleep", self.sleeps.append)
+
+    @staticmethod
+    def _cli(by_day: dict[str, list[dict]] | None = None) -> MagicMock:
+        cli = MagicMock()
+        cli.get_mkt_margin_interest.side_effect = lambda date_yyyymmdd: FakeDataFrame(
+            (by_day or {}).get(date_yyyymmdd, [])
+        )
+        return cli
+
+    @staticmethod
+    def _asked(cli: MagicMock) -> list[str]:
+        return [c.kwargs["date_yyyymmdd"] for c in cli.get_mkt_margin_interest.call_args_list]
+
+    @staticmethod
+    def _cache(conn, *days: str) -> None:
+        rows = [{"Code": "13010", "Date": d} for d in days]
+        _store_tier1(conn, "markets_margin_interest", rows, [("Code", "code"), ("Date", "date")])
+
+    def test_asks_only_missing_weekdays(self, db_conn):
+        self._cache(db_conn, "2026-08-10", "2026-08-11", "2026-08-13", "2026-08-14", "2026-08-17")
+        row = {"Code": "13010", "Date": "2026-08-18 00:00:00", "PubDate": "2026-08-19 00:00:00"}
+        cli = self._cli({"20260818": [row]})
+        assert daily_fetch.fetch_margin_interest(cli, db_conn, "standard") == 1
+        assert self._asked(cli) == ["20260812", "20260818", "20260819"]
+        data = db_conn.execute(
+            "SELECT data FROM markets_margin_interest WHERE date = '2026-08-18'"
+        ).fetchone()[0]
+        assert json.loads(data)["PubDate"] == "2026-08-19"
+
+    def test_resumes_after_a_long_outage(self, db_conn):
+        self._cache(db_conn, "2026-07-31")
+        cli = self._cli()
+        daily_fetch.fetch_margin_interest(cli, db_conn, "standard")
+        assert self._asked(cli)[0] == "20260803"
+
+    def test_backfill_covers_the_requested_days(self, db_conn):
+        self._cache(db_conn, "2026-08-18")
+        cli = self._cli()
+        assert daily_fetch._run_backfill(cli, db_conn, ["margin_interest"], 6, "standard") == []
+        # today - 6 (Thu 13th) through today, minus the cached 18th
+        assert self._asked(cli) == ["20260813", "20260814", "20260817", "20260819"]
+
+    def test_a_failing_day_does_not_block_newer_ones(self, db_conn):
+        self._cache(db_conn, "2026-08-14")
+
+        def answer(date_yyyymmdd):
+            if date_yyyymmdd == "20260817":
+                raise RuntimeError("500 Server Error")
+            if date_yyyymmdd == "20260818":
+                return FakeDataFrame([{"Code": "13010", "Date": "2026-08-18"}])
+            return FakeDataFrame([])
+
+        cli = MagicMock()
+        cli.get_mkt_margin_interest.side_effect = answer
+        with pytest.raises(RuntimeError, match="stored 1 rows, failed for 2026-08-17$"):
+            daily_fetch.fetch_margin_interest(cli, db_conn, "standard")
+        assert self._asked(cli)[-1] == "20260819"
+
+    def test_a_refused_call_stops_early_and_fails_the_step(self, db_conn):
+        cli = MagicMock()
+        cli.get_mkt_margin_interest.side_effect = _FakeHTTPError(403)
+        failed = daily_fetch._run_backfill(cli, db_conn, ["margin_interest"], 90, "standard")
+        assert failed == ["margin_interest"]
+        assert len(self._asked(cli)) == daily_fetch.SWEEP_MAX_CONSECUTIVE_ERRORS
+
+    def test_a_long_backfill_is_paced(self, db_conn):
+        cli = self._cli()
+        daily_fetch._run_backfill(cli, db_conn, ["margin_interest"], 90, "standard")
+        calls = len(self._asked(cli))
+        assert calls > 60
+        assert self.sleeps == [daily_fetch.SWEEP_INTERVAL_SECONDS] * (calls - 1)
+
+    def test_a_normal_run_is_not_paced(self, db_conn):
+        daily_fetch.fetch_margin_interest(self._cli(), db_conn, "standard")
+        assert self.sleeps == []
+
+    def test_a_429_is_retried_after_a_wait(self, db_conn):
+        self._cache(db_conn, "2026-08-10", "2026-08-11", "2026-08-12", "2026-08-13")
+        self._cache(db_conn, "2026-08-14", "2026-08-17", "2026-08-18")
+        limited = _FakeHTTPError(429)
+        limited.response.headers = {}
+        cli = MagicMock()
+        cli.get_mkt_margin_interest.side_effect = [limited, limited, FakeDataFrame([])]
+        assert daily_fetch.fetch_margin_interest(cli, db_conn, "standard") == 0
+        assert self.sleeps == [5, 10]

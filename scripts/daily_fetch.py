@@ -36,7 +36,7 @@ import os
 import sqlite3
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any
@@ -207,8 +207,11 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
 
 
 def _sanitize_row(row_data: dict) -> dict:
-    """Convert NaN to None (for JSON serialization)."""
-    return {k: (None if isinstance(v, float) and v != v else v) for k, v in row_data.items()}
+    """Convert NaN and pandas NaT to None (for JSON serialization)."""
+    return {
+        k: (None if (isinstance(v, float) and v != v) or type(v).__name__ == "NaTType" else v)
+        for k, v in row_data.items()
+    }
 
 
 def _store_tier1(
@@ -436,13 +439,14 @@ def _earnings_sweep_dates(today: datetime, back: int, ahead: int) -> list[str]:
     return dates
 
 
-def _earnings_api_call(cli: jquantsapi.ClientV2, date_iso: str, *, max_retries: int = 5):
-    """Paced, 429-retrying single-day scheduled_date= call.
+def _call_with_429_retry(
+    call: Callable[[], Any], label: str, *, base_wait: float, max_retries: int = 5
+) -> Any:
+    """Run ``call``, backing off when a 429 survives jquantsapi's own retries.
 
     jquantsapi's own retry (urllib3.Retry(total=3, status_forcelist=[429,...]))
     has no backoff_factor and does not actually avoid a 429 storm — see the
-    EARNINGS_SWEEP_MIN_INTERVAL_S comment. This wrapper paces every call and,
-    on a 429 that survives jquantsapi's built-in retries, backs off further.
+    EARNINGS_SWEEP_MIN_INTERVAL_S comment.
 
     When jquantsapi's own retry is itself exhausted by a sustained 429 storm,
     requests raises ``RetryError`` with ``response=None`` (verified against
@@ -450,14 +454,18 @@ def _earnings_api_call(cli: jquantsapi.ClientV2, date_iso: str, *, max_retries: 
     attach), not the ``HTTPError(response=...)`` shape a plain status-code
     check expects. That case is treated as retryable too, just without a
     Retry-After header to read.
+
+    Args:
+        call: The API call
+        label: What is being fetched, for the log
+        base_wait: First wait in seconds, doubled each time (Retry-After wins)
+        max_retries: Attempts in total; the last failure is raised
     """
-    date_ymd = date_iso.replace("-", "")
-    time.sleep(EARNINGS_SWEEP_MIN_INTERVAL_S)
     for attempt in range(max_retries):
         try:
-            return cli.get_fin_earnings_date(scheduled_date_yyyymmdd=date_ymd)
+            return call()
         except Exception as e:  # noqa: BLE001 — duck-typed HTTP status below; any
-            # other failure is retried the same way since jquantsapi's own
+            # other failure is raised the same way since jquantsapi's own
             # exception types are not part of its stable import surface.
             status = getattr(getattr(e, "response", None), "status_code", None)
             retryable = status == 429 or type(e).__name__ == "RetryError"
@@ -474,14 +482,26 @@ def _earnings_api_call(cli: jquantsapi.ClientV2, date_iso: str, *, max_retries: 
                 except ValueError:
                     pass  # Retry-After can be HTTP-date formatted (RFC 9110)
             if wait is None:
-                wait = EARNINGS_SWEEP_MIN_INTERVAL_S * (2**attempt)
+                wait = base_wait * (2**attempt)
             print(
-                f"  {date_iso}: {status or 'retry exhausted'}, retrying in {wait:.1f}s "
+                f"  {label}: {status or 'retry exhausted'}, retrying in {wait:.1f}s "
                 f"(attempt {attempt + 1}/{max_retries})"
             )
             # This sleep also serves as the pacing delay before the next
             # attempt — no separate pacing sleep is added per retry.
             time.sleep(wait)
+
+
+def _earnings_api_call(cli: jquantsapi.ClientV2, date_iso: str, *, max_retries: int = 5):
+    """Paced, 429-retrying single-day scheduled_date= call."""
+    date_ymd = date_iso.replace("-", "")
+    time.sleep(EARNINGS_SWEEP_MIN_INTERVAL_S)
+    return _call_with_429_retry(
+        lambda: cli.get_fin_earnings_date(scheduled_date_yyyymmdd=date_ymd),
+        date_iso,
+        base_wait=EARNINGS_SWEEP_MIN_INTERVAL_S,
+        max_retries=max_retries,
+    )
 
 
 def _earnings_date_cache_key(date_key: str) -> str:
@@ -864,14 +884,26 @@ def fetch_margin_interest(
     cli: jquantsapi.ClientV2,
     conn: sqlite3.Connection,
     plan: str,
+    backfill_days: int | None = None,
 ) -> int:
-    """Fetch margin interest data into Tier 1 cache (Standard+)."""
-    return _fetch_markets_tier1(
+    """Fetch margin interest cross-sections into Tier 1 cache (Standard+).
+
+    One date-wide call per missing weekday: the API spec has no code-less date
+    range, and jquants-api-client 2.8 refuses one. Before 2026-09-25 the data is
+    weekly, so most days of an older backfill come back empty.
+    """
+    return _fetch_daily_cross_sections(
         cli.get_mkt_margin_interest,
         conn,
-        table="markets_margin_interest",
-        key_mapping=[("Code", "code"), ("Date", "date")],
-        plan=plan,
+        "markets_margin_interest",
+        "margin-interest",
+        plan,
+        # A backfill of N days starts at today - N, as _run_backfill's other ranges do
+        days=backfill_days + 1 if backfill_days else MARGIN_CATCHUP_DAYS,
+        min_day_rows=MARGIN_MIN_DAY_ROWS,
+        resume=backfill_days is None,
+        # 2.8 parses PubDate into a Timestamp; the API and older rows have a plain date
+        date_columns=("PubDate",),
     )
 
 
@@ -1047,6 +1079,18 @@ def populate_screener_results(conn: sqlite3.Connection) -> int:
     return written
 
 
+# Day-by-day sweeps (valuation, margin interest). A normal run asks a few days
+# and is not paced on paid plans; a long backfill or resume is, because a
+# sequential sweep at 0.4s spacing tripped a 429 after ~30 requests. The backoff
+# adds up to more than the one-minute rate window.
+SWEEP_UNPACED_CALLS = 10
+SWEEP_INTERVAL_SECONDS = 1.5
+SWEEP_BACKOFF_SECONDS = 5
+SWEEP_MAX_CONSECUTIVE_ERRORS = 3
+# Days of margin-interest deliveries a normal run covers at least
+MARGIN_CATCHUP_DAYS = 10
+# Same meaning as VALUATION_MIN_DAY_ROWS below (~4,270 issues a day)
+MARGIN_MIN_DAY_ROWS = 1000
 # Days of valuation deliveries a normal run covers (#628)
 VALUATION_CATCHUP_DAYS = 10
 # A cached day with fewer rows than this is not a full cross-section: the MCP
@@ -1062,6 +1106,115 @@ _JST = timezone(timedelta(hours=9))
 def _jst_today():
     """Today's date on the exchange's clock, whatever the host's timezone."""
     return datetime.now(_JST).date()
+
+
+def _fetch_daily_cross_sections(
+    method: Callable[..., Any],
+    conn: sqlite3.Connection,
+    table: str,
+    flag: str,
+    plan: str,
+    *,
+    days: int,
+    min_day_rows: int,
+    resume: bool = False,
+    date_columns: tuple[str, ...] = (),
+) -> int:
+    """Fill a (code, date) table with one date-wide call per missing weekday.
+
+    Args:
+        method: jquantsapi method taking ``date_yyyymmdd``
+        conn: SQLite connection
+        table: Tier 1 table name
+        flag: CLI flag name, for the backfill hint
+        plan: Subscription plan (Free sees data 12 weeks late, 5 requests a minute)
+        days: Length of the window, which ends at the plan's latest accessible day
+        min_day_rows: Rows a cached day needs to count as a full cross-section
+        resume: Extend the window back to the day after the latest full one, so
+            a run after a long outage closes the gap by itself
+        date_columns: Non-key columns to store as YYYY-MM-DD
+
+    Returns:
+        Number of inserted rows. A failed day does not stop the others, but
+        raises at the end so the caller reports the step.
+    """
+    end = _jst_today()
+    if plan == "free":
+        end -= timedelta(weeks=FREE_DELAY_WEEKS)
+    start = end - timedelta(days=days - 1)
+
+    full_days = [
+        str(r[0])[:10]
+        for r in conn.execute(
+            f"SELECT date FROM {table} GROUP BY date HAVING COUNT(*) >= ?",
+            (min_day_rows,),
+        )
+    ]
+    if resume and full_days:
+        start = min(start, date.fromisoformat(max(full_days)) + timedelta(days=1))
+    print(f"  window: {start.isoformat()}..{end.isoformat()}")
+    have = {d for d in full_days if d >= start.isoformat()}
+    older = [d for d in full_days if d < start.isoformat()]
+    # The weekday just before the window should be full; if it is not, a
+    # session may have aged out (holidays can raise a false alarm, never hide one)
+    before = start - timedelta(days=1)
+    while before.weekday() >= 5:
+        before -= timedelta(days=1)
+    if older and max(older) < before.isoformat():
+        print(
+            f"  gap: nothing full between {max(older)} and {start.isoformat()};"
+            f" run --{flag} --backfill N to fill it"
+        )
+
+    pending = [
+        day
+        for day in (start + timedelta(days=n) for n in range((end - start).days + 1))
+        if day.weekday() < 5 and day.isoformat() not in have
+    ]
+    if plan == "free":
+        interval = FREE_REQUEST_INTERVAL_SECONDS  # 5 requests a minute
+    elif len(pending) > SWEEP_UNPACED_CALLS:
+        interval = SWEEP_INTERVAL_SECONDS
+    else:
+        interval = 0
+
+    total = 0
+    failed: list[str] = []
+    consecutive_errors = 0
+    last_error: Exception | None = None
+    for i, day in enumerate(pending):
+        if i and interval:
+            time.sleep(interval)
+        try:
+            df = _call_with_429_retry(
+                lambda: method(date_yyyymmdd=day.strftime("%Y%m%d")),
+                day.isoformat(),
+                base_wait=max(interval, SWEEP_BACKOFF_SECONDS),
+            )
+        except Exception as e:  # noqa: BLE001 — one bad day must not hide the newer ones
+            print(f"  {day.isoformat()}: error: {e}")
+            failed.append(day.isoformat())
+            last_error = e
+            consecutive_errors += 1
+            if consecutive_errors >= SWEEP_MAX_CONSECUTIVE_ERRORS:
+                print(f"  stopping after {consecutive_errors} consecutive errors")
+                break
+            continue
+        consecutive_errors = 0
+        if df is not None and len(df) > 0:
+            rows = [_sanitize_row(r.to_dict()) for _, r in df.iterrows()]
+            for row in rows:
+                for col in date_columns:
+                    if row.get(col) is not None:
+                        row[col] = str(row[col])[:10]
+            n = _store_tier1(conn, table, rows, [("Code", "code"), ("Date", "date")])
+            print(f"  {day.isoformat()}: {n} rows")
+            total += n
+    if failed:
+        raise RuntimeError(
+            f"{table}: stored {total} rows, failed for {', '.join(failed)}"
+        ) from last_error
+    return total
 
 
 def fetch_valuation(
@@ -1088,51 +1241,15 @@ def fetch_valuation(
         print("  skipped: jquants-api-client has no get_eq_valuation (needs >=2.7.0)")
         return 0
 
-    end = _jst_today()
-    if plan == "free":
-        end -= timedelta(weeks=FREE_DELAY_WEEKS)
-    start = end - timedelta(days=(backfill_days or VALUATION_CATCHUP_DAYS) - 1)
-
-    full_days = [
-        str(r[0])[:10]
-        for r in conn.execute(
-            "SELECT date FROM equities_valuation GROUP BY date HAVING COUNT(*) >= ?",
-            (VALUATION_MIN_DAY_ROWS,),
-        )
-    ]
-    print(f"  window: {start.isoformat()}..{end.isoformat()}")
-    have = {d for d in full_days if d >= start.isoformat()}
-    older = [d for d in full_days if d < start.isoformat()]
-    # The weekday just before the window should be full; if it is not, a
-    # session may have aged out (holidays can raise a false alarm, never hide one)
-    before = start - timedelta(days=1)
-    while before.weekday() >= 5:
-        before -= timedelta(days=1)
-    if older and max(older) < before.isoformat():
-        print(
-            f"  gap: nothing full between {max(older)} and {start.isoformat()};"
-            " run --valuation --backfill N to fill it"
-        )
-
-    total = 0
-    calls = 0
-    day = start
-    while day <= end:
-        if day.weekday() < 5 and day.isoformat() not in have:
-            if calls and plan == "free":
-                # Free allows 5 requests a minute; stay under it across the sweep
-                time.sleep(FREE_REQUEST_INTERVAL_SECONDS)
-            calls += 1
-            df = method(date_yyyymmdd=day.strftime("%Y%m%d"))
-            if df is not None and len(df) > 0:
-                rows = [_sanitize_row(r.to_dict()) for _, r in df.iterrows()]
-                n = _store_tier1(
-                    conn, "equities_valuation", rows, [("Code", "code"), ("Date", "date")]
-                )
-                print(f"  {day.isoformat()}: {n} rows")
-                total += n
-        day += timedelta(days=1)
-    return total
+    return _fetch_daily_cross_sections(
+        method,
+        conn,
+        "equities_valuation",
+        "valuation",
+        plan,
+        days=backfill_days or VALUATION_CATCHUP_DAYS,
+        min_day_rows=VALUATION_MIN_DAY_ROWS,
+    )
 
 
 def fetch_calendar(
@@ -1208,12 +1325,6 @@ BACKFILL_REGISTRY: dict[str, tuple[str, callable, str, list[tuple[str, str]]]] =
         "markets_short_ratio",
         [("S33", "s33"), ("Date", "date")],
     ),
-    "margin_interest": (
-        "margin interest",
-        "get_mkt_margin_interest",
-        "markets_margin_interest",
-        [("Code", "code"), ("Date", "date")],
-    ),
     "margin_alert": (
         "margin regulation alerts",
         "get_mkt_margin_alert",
@@ -1227,6 +1338,9 @@ BACKFILL_REGISTRY: dict[str, tuple[str, callable, str, list[tuple[str, str]]]] =
         [("Code", "code"), ("Date", "date")],
     ),
 }
+
+# Backfill-capable endpoints that are asked one day at a time
+DAILY_BACKFILL_ENDPOINTS = ("valuation", "margin_interest")
 
 
 def _run_backfill(
@@ -1249,12 +1363,13 @@ def _run_backfill(
     print(f"backfill: {from_date} → {to_date} ({days} days)")
 
     for ep in targets:
-        if ep == "valuation":
+        if ep in DAILY_BACKFILL_ENDPOINTS:
             # Date-wide only (the API needs code or date): one call per missing weekday
-            print("backfilling valuation metrics...")
+            label, func = FETCH_REGISTRY[ep]
+            print(f"backfilling {label}...")
             t0 = time.time()
             try:
-                n = fetch_valuation(cli, conn, plan, backfill_days=days)
+                n = func(cli, conn, plan, backfill_days=days)
             except Exception as e:
                 print(f"  error: {e}")
                 n = 0

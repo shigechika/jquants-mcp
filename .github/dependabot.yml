@@ -14,17 +14,10 @@ updates:
     # package imports (2.0 removed mcp.server.fastmcp; see #626 / #635).
     # Widening the "<N" cap alone then breaks every fresh install, so major
     # SDK bumps are migrated by hand rather than bumped by Dependabot.
-    #
-    # jquants-api-client 2.8 rejects the code-less from/to margin-interest call
-    # daily_fetch.py makes. The tests mock that client, so CI cannot catch it.
-    # Drop this entry once daily_fetch.py is migrated.
     ignore:
       - dependency-name: "mcp"
         update-types:
           - version-update:semver-major
-      - dependency-name: "jquants-api-client"
-        versions:
-          - ">=2.8"
     labels:
       - dependencies
 
