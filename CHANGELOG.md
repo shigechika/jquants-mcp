@@ -5,6 +5,13 @@ For entries prior to the introduction of release-please (up to v0.3.0, released 
 
 ---
 
+## [2.1.1](https://github.com/shigechika/jquants-mcp/compare/v2.1.0...v2.1.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **daily-fetch:** do not fail the step when the subscription does not cover the endpoint ([#692](https://github.com/shigechika/jquants-mcp/issues/692)) ([8210b57](https://github.com/shigechika/jquants-mcp/commit/8210b5746cf93a8ec356402123d177ce8f59fcf6))
+
 ## [2.1.0](https://github.com/shigechika/jquants-mcp/compare/v2.0.0...v2.1.0) (2027-01-01)
 
 
