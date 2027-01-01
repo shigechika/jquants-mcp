@@ -56,6 +56,11 @@ from daily_fetch import (  # noqa: E402
 # ============================================================
 
 
+def _raise(exc: Exception):
+    """Raise ``exc``; lets a lambda side_effect fail for some arguments."""
+    raise exc
+
+
 class _FakeHTTPError(Exception):
     """Minimal stand-in for requests.exceptions.HTTPError.
 
@@ -1756,12 +1761,39 @@ class TestFetchMarginInterest:
             daily_fetch.fetch_margin_interest(cli, db_conn, "standard")
         assert self._asked(cli)[-1] == "20260819"
 
-    def test_a_refused_call_stops_early_and_fails_the_step(self, db_conn):
+    def test_a_failing_call_stops_early_and_fails_the_step(self, db_conn):
         cli = MagicMock()
-        cli.get_mkt_margin_interest.side_effect = _FakeHTTPError(403)
+        cli.get_mkt_margin_interest.side_effect = _FakeHTTPError(500)
         failed = daily_fetch._run_backfill(cli, db_conn, ["margin_interest"], 90, "standard")
         assert failed == ["margin_interest"]
         assert len(self._asked(cli)) == daily_fetch.SWEEP_MAX_CONSECUTIVE_ERRORS
+
+    def test_a_403_ends_the_sweep_without_failing_the_step(self, db_conn, capsys):
+        # A cache configured for a higher plan than the API key has
+        cli = MagicMock()
+        cli.get_mkt_margin_interest.side_effect = _FakeHTTPError(403)
+        assert daily_fetch.fetch_margin_interest(cli, db_conn, "standard") == 0
+        assert len(self._asked(cli)) == 1
+        assert "not available on this subscription" in capsys.readouterr().out
+        failed = daily_fetch._run_backfill(cli, db_conn, ["margin_interest"], 90, "standard")
+        assert failed == []
+
+    def test_a_403_after_an_answered_day_fails_the_step(self, db_conn):
+        # The subscription covered the first day, so a later 403 is a real error
+        row = {"Code": "13010", "Date": "2026-08-10 00:00:00", "PubDate": "2026-08-11 00:00:00"}
+        cli = MagicMock()
+        cli.get_mkt_margin_interest.side_effect = lambda date_yyyymmdd: (
+            FakeDataFrame([row]) if date_yyyymmdd == "20260810" else _raise(_FakeHTTPError(403))
+        )
+        with pytest.raises(RuntimeError, match="stored 1 rows, failed for 2026-08-11"):
+            daily_fetch.fetch_margin_interest(cli, db_conn, "standard")
+        assert len(self._asked(cli)) == 1 + daily_fetch.SWEEP_MAX_CONSECUTIVE_ERRORS
+
+    def test_a_403_on_a_free_endpoint_fails_the_step(self, db_conn):
+        cli = MagicMock()
+        cli.get_eq_valuation.side_effect = _FakeHTTPError(403)
+        with pytest.raises(RuntimeError, match="failed for"):
+            daily_fetch.fetch_valuation(cli, db_conn, "standard")
 
     def test_a_long_backfill_is_paced(self, db_conn):
         cli = self._cli()
