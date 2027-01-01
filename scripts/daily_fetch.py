@@ -1136,7 +1136,9 @@ def _fetch_daily_cross_sections(
 
     Returns:
         Number of inserted rows. A failed day does not stop the others, but
-        raises at the end so the caller reports the step.
+        raises at the end so the caller reports the step. A 403 (the
+        subscription does not cover the endpoint) ends the sweep without
+        failing the step.
     """
     end = _jst_today()
     if plan == "free":
@@ -1192,6 +1194,13 @@ def _fetch_daily_cross_sections(
                 base_wait=max(interval, SWEEP_BACKOFF_SECONDS),
             )
         except Exception as e:  # noqa: BLE001 — one bad day must not hide the newer ones
+            if getattr(getattr(e, "response", None), "status_code", None) == 403:
+                # The subscription does not cover this endpoint. A cache can be
+                # configured for a higher plan than the API key has (its rows
+                # then come from another importer), so this is not a failure,
+                # and asking for the remaining days would only repeat it.
+                print(f"  {day.isoformat()}: not available on this subscription (403), skipping")
+                break
             print(f"  {day.isoformat()}: error: {e}")
             failed.append(day.isoformat())
             last_error = e

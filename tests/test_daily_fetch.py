@@ -1756,12 +1756,29 @@ class TestFetchMarginInterest:
             daily_fetch.fetch_margin_interest(cli, db_conn, "standard")
         assert self._asked(cli)[-1] == "20260819"
 
-    def test_a_refused_call_stops_early_and_fails_the_step(self, db_conn):
+    def test_a_failing_call_stops_early_and_fails_the_step(self, db_conn):
         cli = MagicMock()
-        cli.get_mkt_margin_interest.side_effect = _FakeHTTPError(403)
+        cli.get_mkt_margin_interest.side_effect = _FakeHTTPError(500)
         failed = daily_fetch._run_backfill(cli, db_conn, ["margin_interest"], 90, "standard")
         assert failed == ["margin_interest"]
         assert len(self._asked(cli)) == daily_fetch.SWEEP_MAX_CONSECUTIVE_ERRORS
+
+    def test_a_403_ends_the_sweep_without_failing_the_step(self, db_conn, capsys):
+        # A cache configured for a higher plan than the API key has
+        cli = MagicMock()
+        cli.get_mkt_margin_interest.side_effect = _FakeHTTPError(403)
+        assert daily_fetch.fetch_margin_interest(cli, db_conn, "standard") == 0
+        assert len(self._asked(cli)) == 1
+        assert "not available on this subscription" in capsys.readouterr().out
+        failed = daily_fetch._run_backfill(cli, db_conn, ["margin_interest"], 90, "standard")
+        assert failed == []
+
+    def test_a_403_keeps_the_failure_of_an_earlier_day(self, db_conn):
+        cli = MagicMock()
+        cli.get_mkt_margin_interest.side_effect = [_FakeHTTPError(500), _FakeHTTPError(403)]
+        with pytest.raises(RuntimeError, match="stored 0 rows, failed for"):
+            daily_fetch.fetch_margin_interest(cli, db_conn, "standard")
+        assert len(self._asked(cli)) == 2
 
     def test_a_long_backfill_is_paced(self, db_conn):
         cli = self._cli()
