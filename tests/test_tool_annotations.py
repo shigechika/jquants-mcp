@@ -47,6 +47,10 @@ EXPECTED_ANNOTATIONS: dict[str, dict[str, bool]] = {
     "get_derivatives_bars_daily_futures": READ_ONLY_API,
     "get_derivatives_bars_daily_options": READ_ONLY_API,
     "get_derivatives_bars_daily_options_225": READ_ONLY_API,
+    # tools/edinet.py
+    "get_edinet_major_shareholders": READ_ONLY_API,
+    "get_edinet_cross_shareholdings": READ_ONLY_API,
+    "get_edinet_large_volume_shareholders": READ_ONLY_API,
     # tools/markets.py
     "get_markets_margin_interest": READ_ONLY_API,
     "get_markets_margin_alert": READ_ONLY_API,

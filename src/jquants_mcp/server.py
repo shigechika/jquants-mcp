@@ -729,6 +729,7 @@ def _register_tools() -> None:
     from .tools import (
         bulk,
         derivatives,
+        edinet,
         equities,
         financials,
         indices,
@@ -744,6 +745,7 @@ def _register_tools() -> None:
     financials.register(mcp, _get_user_client, _get_cache)
     indices.register(mcp, _get_user_client, _get_cache)
     derivatives.register(mcp, _get_user_client, _get_cache)
+    edinet.register(mcp, _get_user_client, _get_cache)
     markets.register(mcp, _get_user_client, _get_cache)
     bulk.register(mcp, _get_user_client, _get_cache)
     screener.register(mcp, _get_user_client, _get_cache)

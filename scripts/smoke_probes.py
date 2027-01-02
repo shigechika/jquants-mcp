@@ -158,6 +158,12 @@ PROBES: dict[str, Probe] = {
     "get_derivatives_bars_daily_options_225": Probe(
         args={"date": "{t}"}, allow_plan_restriction=True
     ),
+    # -- edinet -----------------------------------------------------------
+    "get_edinet_major_shareholders": Probe(args={"code": TOYOTA}, allow_plan_restriction=True),
+    "get_edinet_cross_shareholdings": Probe(args={"code": TOYOTA}, allow_plan_restriction=True),
+    "get_edinet_large_volume_shareholders": Probe(
+        args={"code": TOYOTA}, allow_plan_restriction=True
+    ),
     # -- bulk -------------------------------------------------------------
     "get_bulk_list": Probe(args={"endpoint": "/equities/master"}, allow_plan_restriction=True),
     "get_bulk_download_url": Probe(

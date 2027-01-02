@@ -157,6 +157,9 @@ ENDPOINT_TTL: dict[str, int] = {
     "/derivatives/bars/daily/futures": TTL_24H,
     "/derivatives/bars/daily/options": TTL_24H,
     "/derivatives/bars/daily/options/225": TTL_24H,
+    "/edinet/major-shareholders": TTL_24H,
+    "/edinet/cross-shareholdings": TTL_24H,
+    "/edinet/large-volume-shareholders": TTL_24H,
     "/equities/bars/daily/am": TTL_NONE,  # intraday data, do not cache
     "/equities/bars/minute": TTL_24H,
     "/fins/details": TTL_24H,

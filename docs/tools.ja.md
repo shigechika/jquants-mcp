@@ -162,6 +162,6 @@ AI エージェントが `get_comparison_chart_data` を `mode="return_pct"`（�
 | 「キャッシュの状況」 | `cache_status` |
 | 「キャッシュをクリアして」 | `cache_clear` |
 
-56 ツールの完全な一覧（エンドポイント / プラン要件 / パラメータ表）は
+59 ツールの完全な一覧（エンドポイント / プラン要件 / パラメータ表）は
 [GitHub README の Available Tools](https://github.com/shigechika/jquants-mcp#available-tools)
 にまとまっています。
