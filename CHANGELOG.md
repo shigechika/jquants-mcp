@@ -5,6 +5,13 @@ For entries prior to the introduction of release-please (up to v0.3.0, released 
 
 ---
 
+## [2.2.0](https://github.com/shigechika/jquants-mcp/compare/v2.1.1...v2.2.0) (2027-01-02)
+
+
+### Features
+
+* **edinet:** add shareholder tools for the three EDINET endpoints ([#694](https://github.com/shigechika/jquants-mcp/issues/694)) ([a792449](https://github.com/shigechika/jquants-mcp/commit/a7924495d990e6db33257470ca0d72440976a164))
+
 ## [2.1.1](https://github.com/shigechika/jquants-mcp/compare/v2.1.0...v2.1.1) (2027-01-01)
 
 
