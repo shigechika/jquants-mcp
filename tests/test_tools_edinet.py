@@ -1,0 +1,168 @@
+"""Tests for the EDINET shareholder tools."""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+import jquants_mcp.server as server_module
+from jquants_mcp.cache.store import CacheStore
+from jquants_mcp.client import JQuantsClient
+from jquants_mcp.config import Settings
+from jquants_mcp.exceptions import APIError
+
+TOOLS = {
+    "get_edinet_major_shareholders": "/edinet/major-shareholders",
+    "get_edinet_cross_shareholdings": "/edinet/cross-shareholdings",
+    "get_edinet_large_volume_shareholders": "/edinet/large-volume-shareholders",
+}
+
+
+@pytest.fixture()
+def mock_env(tmp_path):
+    settings = Settings(
+        jquants_api_key="test-key",
+        jquants_plan="standard",
+        jquants_cache_dir=str(tmp_path),
+        max_retries=1,
+        retry_base_delay=0.01,
+    )
+    client = JQuantsClient(settings)
+    cache = CacheStore(tmp_path / "test.db", default_plan=settings.jquants_plan)
+
+    with (
+        patch.object(server_module, "_settings", settings),
+        patch.object(server_module, "_client", client),
+        patch.object(server_module, "_cache", cache),
+    ):
+        yield {"settings": settings, "client": client, "cache": cache}
+
+    cache.close()
+
+
+async def _call(tool_name: str, **kwargs) -> dict:
+    _, structured = await server_module.mcp.call_tool(tool_name, kwargs)
+    return structured
+
+
+def _filing(doc_id: str, sub_date: str, **extra) -> dict:
+    return {
+        "DocId": doc_id,
+        "Code": "72030",
+        "SubDate": sub_date,
+        "SubTime": "15:00:00",
+        "Hldrs": [
+            {"Rank": 1, "HldrName": "Holder A", "ShsRatio": 0.13},
+            {"Rank": 2, "HldrName": "Holder B", "ShsRatio": 0.06},
+        ],
+        **extra,
+    }
+
+
+class TestQueryShape:
+    @pytest.mark.parametrize("tool", TOOLS)
+    async def test_needs_a_filter(self, mock_env, tool):
+        result = await _call(tool)
+        assert result["error"] is True
+
+    @pytest.mark.parametrize("tool", TOOLS)
+    async def test_code_and_edinet_code_cannot_be_combined(self, mock_env, tool):
+        result = await _call(tool, code="7203", edinet_code="E02144")
+        assert result["error"] is True
+
+    @pytest.mark.parametrize("bad", ["E2144", "e02144", "02144", "E021445"])
+    async def test_rejects_a_malformed_edinet_code(self, mock_env, bad):
+        result = await _call("get_edinet_major_shareholders", edinet_code=bad)
+        assert result["error"] is True
+
+    @pytest.mark.parametrize("limit", [0, 101])
+    async def test_rejects_a_limit_out_of_range(self, mock_env, limit):
+        result = await _call("get_edinet_major_shareholders", code="7203", limit=limit)
+        assert result["error"] is True
+
+    @pytest.mark.parametrize(("tool", "path"), TOOLS.items())
+    async def test_sends_the_endpoint_and_a_compact_date(self, mock_env, tool, path):
+        mock_fn = AsyncMock(return_value=[])
+        with patch.object(mock_env["client"], "get_all_pages", mock_fn):
+            result = await _call(tool, edinet_code="E02144", date="2026-06-26")
+        assert result["count"] == 0
+        mock_fn.assert_awaited_once_with(path, {"edinet_code": "E02144", "date": "20260626"})
+
+
+class TestAnswerShape:
+    async def test_an_issuer_query_keeps_the_detail_newest_first(self, mock_env):
+        rows = [_filing("OLD", "2024-06-20"), _filing("NEW", "2026-06-24")]
+        with patch.object(
+            mock_env["client"], "get_all_pages", new_callable=AsyncMock, return_value=rows
+        ):
+            result = await _call("get_edinet_major_shareholders", code="7203")
+        assert [r["DocId"] for r in result["data"]] == ["NEW", "OLD"]
+        assert result["data"][0]["Hldrs"][0]["HldrName"] == "Holder A"
+        assert result["total"] == 2
+        assert "truncated" not in result
+        assert "detail_omitted" not in result
+
+    async def test_limit_cuts_the_oldest_filings(self, mock_env):
+        rows = [_filing(f"D{n}", f"2026-06-{n:02d}") for n in range(1, 6)]
+        with patch.object(
+            mock_env["client"], "get_all_pages", new_callable=AsyncMock, return_value=rows
+        ):
+            result = await _call("get_edinet_large_volume_shareholders", code="7203", limit=2)
+        assert [r["DocId"] for r in result["data"]] == ["D5", "D4"]
+        assert result["count"] == 2
+        assert result["total"] == 5
+        assert result["truncated"] is True
+
+    async def test_a_date_only_query_drops_the_nested_detail(self, mock_env):
+        rows = [_filing("D1", "2026-06-26", TotalShsRatio=0.051)]
+        with patch.object(
+            mock_env["client"], "get_all_pages", new_callable=AsyncMock, return_value=rows
+        ):
+            large = await _call("get_edinet_large_volume_shareholders", date="20260626")
+            major = await _call("get_edinet_major_shareholders", date="20260626")
+        assert large["detail_omitted"] is True
+        assert "Hldrs" not in large["data"][0]
+        assert large["data"][0]["HldrNames"] == ["Holder A", "Holder B"]
+        assert large["data"][0]["TotalShsRatio"] == 0.051
+        assert major["data"][0]["TopHldrNames"] == ["Holder A", "Holder B"]
+
+    async def test_a_date_only_cross_shareholdings_query_drops_the_report(self, mock_env):
+        rows = [
+            {
+                "DocId": "D1",
+                "Code": "72030",
+                "SubDate": "2026-06-26",
+                "Report": {"ListedIss": 34, "Spec": [{"IsrName": "X"}]},
+                "Largest": None,
+                "SecondLargest": None,
+            }
+        ]
+        with patch.object(
+            mock_env["client"], "get_all_pages", new_callable=AsyncMock, return_value=rows
+        ):
+            by_date = await _call("get_edinet_cross_shareholdings", date="20260626")
+            by_code = await _call("get_edinet_cross_shareholdings", code="7203")
+        assert set(by_date["data"][0]) == {"DocId", "Code", "SubDate"}
+        assert by_code["data"][0]["Report"]["Spec"][0]["IsrName"] == "X"
+
+
+class TestCacheAndErrors:
+    async def test_uses_cache_on_second_call(self, mock_env):
+        mock_fn = AsyncMock(return_value=[_filing("D1", "2026-06-26")])
+        with patch.object(mock_env["client"], "get_all_pages", mock_fn):
+            await _call("get_edinet_major_shareholders", code="7203")
+            result = await _call("get_edinet_major_shareholders", code="7203", limit=1)
+        assert result["count"] == 1
+        assert mock_fn.call_count == 1
+
+    @pytest.mark.parametrize("tool", TOOLS)
+    async def test_api_error_returns_error_dict(self, mock_env, tool):
+        with patch.object(
+            mock_env["client"],
+            "get_all_pages",
+            new_callable=AsyncMock,
+            side_effect=APIError("plan restriction", status_code=403),
+        ):
+            result = await _call(tool, code="7203")
+        assert result["error"] is True

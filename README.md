@@ -6,7 +6,7 @@ English | [日本語](README.ja.md)
 
 An [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server that retrieves Japanese stock market data via [J-Quants API v2](https://jpx-jquants.com/).
 
-User-facing documentation site: <https://shigechika.github.io/jquants-mcp/> (also available in [日本語](https://shigechika.github.io/jquants-mcp/ja/)) — start there if you want a gentler 5-minute introduction. This README is the technical reference (config schema, all 56 tools with parameter tables, deployment).
+User-facing documentation site: <https://shigechika.github.io/jquants-mcp/> (also available in [日本語](https://shigechika.github.io/jquants-mcp/ja/)) — start there if you want a gentler 5-minute introduction. This README is the technical reference (config schema, all 59 tools with parameter tables, deployment).
 
 Release history and changelog: [GitHub Releases](https://github.com/shigechika/jquants-mcp/releases).
 
@@ -30,7 +30,7 @@ Individual frames are in [docs/screenshots/](docs/screenshots/).
 
 ## Features
 
-- **56 MCP tools** — 23 J-Quants API v2 endpoints, 11 market overview + valuation, 10 offline screener, 1 technical indicators, 1 single-stock summary, 3 cache-only equity search + earnings (schedule + results), 2 chart tools (JSON, no optional dependencies), and 5 server utilities
+- **59 MCP tools** — 26 J-Quants API v2 endpoints, 11 market overview + valuation, 10 offline screener, 1 technical indicators, 1 single-stock summary, 3 cache-only equity search + earnings (schedule + results), 2 chart tools (JSON, no optional dependencies), and 5 server utilities
 - **Two-tier SQLite cache** — row-level cache for time-series data, response-level cache with TTL for others
 - **Stock split detection** — automatic cache invalidation when AdjFactor changes
 - **Rate limiting** — plan-aware sliding window (Free: 5/min, Light: 60, Standard: 120, Premium: 500)
@@ -462,6 +462,16 @@ Per-user API keys additionally require `MCP_ENCRYPTION_KEY` on the server — se
 | `get_derivatives_bars_daily_futures` | `/derivatives/bars/daily/futures` | Premium | Futures daily prices |
 | `get_derivatives_bars_daily_options` | `/derivatives/bars/daily/options` | Premium | Options daily prices |
 | `get_derivatives_bars_daily_options_225` | `/derivatives/bars/daily/options/225` | Standard+ | Nikkei 225 options prices |
+
+### EDINET Shareholders (3 tools)
+
+Built from EDINET filings. Give `code` or `edinet_code` (not both) for full filings, newest first; `date` alone lists that day's filings without the nested detail.
+
+| Tool | Endpoint | Plan | Description |
+|---|---|---|---|
+| `get_edinet_major_shareholders` | `/edinet/major-shareholders` | Standard+ | Major shareholders from annual/semi-annual reports |
+| `get_edinet_cross_shareholdings` | `/edinet/cross-shareholdings` | Standard+ | Cross-shareholdings (held issues and book values) |
+| `get_edinet_large_volume_shareholders` | `/edinet/large-volume-shareholders` | Standard+ | Large-volume holding reports (5% rule) |
 
 ### Markets (6 tools)
 

@@ -6,7 +6,7 @@
 
 [J-Quants API v2](https://jpx-jquants.com/) を使って日本株市場データを取得する [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) サーバーです。
 
-ユーザー向けドキュメントサイト: <https://shigechika.github.io/jquants-mcp/ja/>（5 分で始められる導入ガイド。英語版は [https://shigechika.github.io/jquants-mcp/](https://shigechika.github.io/jquants-mcp/)）。本 README は技術リファレンス（設定 schema、56 ツール全パラメータ表、デプロイ）です。
+ユーザー向けドキュメントサイト: <https://shigechika.github.io/jquants-mcp/ja/>（5 分で始められる導入ガイド。英語版は [https://shigechika.github.io/jquants-mcp/](https://shigechika.github.io/jquants-mcp/)）。本 README は技術リファレンス（設定 schema、59 ツール全パラメータ表、デプロイ）です。
 
 リリース履歴・変更履歴は [GitHub Releases](https://github.com/shigechika/jquants-mcp/releases) を参照してください。
 
@@ -30,7 +30,7 @@ Claude iPhone アプリ上で jquants-mcp ツールを呼び出した実際の�
 
 ## 特徴
 
-- **56 の MCP ツール** — J-Quants API v2 全エンドポイント（23）+ マーケット概況・バリュエーション（11）+ オフライン screener（10）+ テクニカル指標（1）+ 単銘柄サマリー（1）+ 銘柄名検索・決算（カレンダー + 実績、3）+ チャートツール（2、JSON、オプション依存なし）+ サーバーユーティリティ（5）
+- **59 の MCP ツール** — J-Quants API v2 エンドポイント（26）+ マーケット概況・バリュエーション（11）+ オフライン screener（10）+ テクニカル指標（1）+ 単銘柄サマリー（1）+ 銘柄名検索・決算（カレンダー + 実績、3）+ チャートツール（2、JSON、オプション依存なし）+ サーバーユーティリティ（5）
 - **2層 SQLite キャッシュ** — 時系列データは行レベル、その他はレスポンスレベル（TTL付き）
 - **株式分割検知** — AdjFactor 変化時にキャッシュを自動無効化
 - **レート制限** — プラン別スライディングウィンドウ（Free: 5回/分, Light: 60, Standard: 120, Premium: 500）
@@ -416,6 +416,16 @@ mcp-stdio serve ... --enable-oauth \
 | `get_derivatives_bars_daily_futures` | `/derivatives/bars/daily/futures` | Premium | 先物四本値 |
 | `get_derivatives_bars_daily_options` | `/derivatives/bars/daily/options` | Premium | オプション四本値 |
 | `get_derivatives_bars_daily_options_225` | `/derivatives/bars/daily/options/225` | Standard+ | 日経225オプション四本値 |
+
+### EDINET 株主情報 (EDINET Shareholders) — 3ツール
+
+EDINET の提出書類にもとづくデータ。`code` か `edinet_code`（併用不可）を指定すると明細つきの書類を新しい順に返し、`date` だけを指定するとその日の提出書類を明細なしで一覧します。
+
+| ツール名 | エンドポイント | 対応プラン | 説明 |
+|---|---|---|---|
+| `get_edinet_major_shareholders` | `/edinet/major-shareholders` | Standard+ | 大株主の状況（有価証券報告書・半期報告書） |
+| `get_edinet_cross_shareholdings` | `/edinet/cross-shareholdings` | Standard+ | 政策保有株式（保有銘柄と貸借対照表計上額） |
+| `get_edinet_large_volume_shareholders` | `/edinet/large-volume-shareholders` | Standard+ | 大量保有報告書・変更報告書（5% ルール） |
 
 ### マーケット (Markets) — 6ツール
 

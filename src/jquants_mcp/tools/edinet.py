@@ -1,0 +1,237 @@
+"""EDINET-derived shareholder tools for jquants-mcp.
+
+Three J-Quants endpoints built from EDINET filings (Standard plan and above):
+major shareholders, cross-shareholdings, and large-volume holding reports.
+They share one query shape: ``code`` or ``edinet_code`` (not both) and/or a
+submission ``date``.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+
+from ..cache.store import CacheStore, TTL_24H, make_cache_key
+from ..client import JQuantsClient
+from ..exceptions import (
+    TOOL_API_ERRORS,
+    format_api_error,
+)
+from ..tool_annotations import READ_ONLY_API
+from ..validators import make_validation_error_response, validate_code, validate_date
+
+logger = logging.getLogger(__name__)
+
+_EDINET_CODE_RE = re.compile(r"^E\d{5}$")
+
+# A date-wide answer holds every filing of the day with its nested detail
+# (0.5-1 MB measured). Without an issuer filter the nested fields are dropped.
+_MAX_LIMIT = 100
+
+
+def _validate(code: str, edinet_code: str, date: str, limit: int) -> list[str]:
+    """Return the validation errors of the shared EDINET query shape."""
+    errors: list[str] = []
+    if code and edinet_code:
+        errors.append("code and edinet_code cannot be combined; give one of them")
+    if not (code or edinet_code or date):
+        errors.append("give at least one of code, edinet_code, date")
+    if code:
+        err = validate_code(code)
+        if err:
+            errors.append(err)
+    if edinet_code and not _EDINET_CODE_RE.match(edinet_code):
+        errors.append(f"edinet_code must look like E02144 (got {edinet_code!r})")
+    if date:
+        err = validate_date(date)
+        if err:
+            errors.append(err)
+    if not 1 <= limit <= _MAX_LIMIT:
+        errors.append(f"limit must be between 1 and {_MAX_LIMIT} (got {limit})")
+    return errors
+
+
+def _newest_first(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        rows,
+        key=lambda r: (str(r.get("SubDate") or ""), str(r.get("SubTime") or "")),
+        reverse=True,
+    )
+
+
+def _holder_names(row: dict[str, Any]) -> list[str]:
+    holders = row.get("Hldrs")
+    if not isinstance(holders, list):
+        return []
+    return [str(h.get("HldrName")) for h in holders if isinstance(h, dict) and h.get("HldrName")]
+
+
+def _shape(
+    rows: list[dict[str, Any]],
+    *,
+    with_detail: bool,
+    limit: int,
+    nested: tuple[str, ...],
+    summarise: Any = None,
+) -> dict[str, Any]:
+    """Order newest first, cut to ``limit`` and drop nested detail if asked."""
+    ordered = _newest_first(rows)
+    out = ordered[:limit]
+    if not with_detail:
+        slim = []
+        for row in out:
+            kept = {k: v for k, v in row.items() if k not in nested}
+            if summarise is not None:
+                kept.update(summarise(row))
+            slim.append(kept)
+        out = slim
+    result: dict[str, Any] = {"count": len(out), "total": len(ordered), "data": out}
+    if len(ordered) > len(out):
+        result["truncated"] = True
+    if not with_detail:
+        result["detail_omitted"] = True
+        result["note"] = "Nested detail omitted; query by code or edinet_code for it."
+    return result
+
+
+def register(
+    mcp: MCPServer,
+    get_client: callable,
+    get_cache: callable,
+) -> None:
+    """Register EDINET tools on the MCP server."""
+
+    async def _fetch(path: str, code: str, edinet_code: str, date: str) -> list[dict[str, Any]]:
+        client: JQuantsClient = await get_client()
+        cache: CacheStore = get_cache()
+        params: dict[str, str] = {}
+        if code:
+            params["code"] = code
+        if edinet_code:
+            params["edinet_code"] = edinet_code
+        if date:
+            params["date"] = date.replace("-", "")
+        cache_key = make_cache_key(path, params)
+        cached = cache.get_response(cache_key)
+        if cached is not None:
+            return cached["data"]
+        data = list(await client.get_all_pages(path, params))
+        cache.put_response(cache_key, {"count": len(data), "data": data}, ttl_seconds=TTL_24H)
+        return data
+
+    @mcp.tool(annotations=READ_ONLY_API)
+    async def get_edinet_major_shareholders(
+        code: str = "",
+        edinet_code: str = "",
+        date: str = "",
+        limit: int = 5,
+    ) -> dict[str, Any]:
+        """Major shareholders (大株主の状況) from annual/semi-annual reports. Standard+.
+
+        Use for 大株主, 筆頭株主, 株主構成, 持株比率, top-10 shareholders of a company.
+        Each filing lists holders in Hldrs (Rank, HldrName, ShsHeld, ShsRatio).
+        For 5%-rule filings (大量保有報告書) use get_edinet_large_volume_shareholders.
+
+        [Supported plans] Standard / Premium
+
+        Args:
+            code: Stock code (4 or 5 digits). Not with edinet_code.
+            edinet_code: EDINET code of the filer (e.g. E02144). Not with code.
+            date: Submission date (YYYYMMDD or YYYY-MM-DD). Alone it lists the
+                day's filings without the Hldrs detail.
+            limit: Newest filings to return (1-100, default 5).
+        """
+        errors = _validate(code, edinet_code, date, limit)
+        if errors:
+            return make_validation_error_response(errors)
+        try:
+            rows = await _fetch("/edinet/major-shareholders", code, edinet_code, date)
+        except TOOL_API_ERRORS as e:
+            return format_api_error(e)
+        return _shape(
+            rows,
+            with_detail=bool(code or edinet_code),
+            limit=limit,
+            nested=("Hldrs",),
+            summarise=lambda r: {"TopHldrNames": _holder_names(r)[:3]},
+        )
+
+    @mcp.tool(annotations=READ_ONLY_API)
+    async def get_edinet_cross_shareholdings(
+        code: str = "",
+        edinet_code: str = "",
+        date: str = "",
+        limit: int = 5,
+    ) -> dict[str, Any]:
+        """Cross-shareholdings (政策保有株式) from annual reports. Standard+.
+
+        Use for 政策保有株式, 持ち合い株, 保有目的が純投資以外の株式, which listed
+        stocks a company holds and their book value. Report holds the filer's
+        totals (ListedIss, ListedBookVal, ...) and Spec, the per-issue list
+        (IsrName, IsrCode, CurShs, CurBookVal).
+
+        [Supported plans] Standard / Premium
+
+        Args:
+            code: Stock code of the holder (4 or 5 digits). Not with edinet_code.
+            edinet_code: EDINET code of the holder (e.g. E02144). Not with code.
+            date: Submission date (YYYYMMDD or YYYY-MM-DD). Alone it lists the
+                day's filings without the Report detail.
+            limit: Newest filings to return (1-100, default 5; one filing can
+                list hundreds of issues).
+        """
+        errors = _validate(code, edinet_code, date, limit)
+        if errors:
+            return make_validation_error_response(errors)
+        try:
+            rows = await _fetch("/edinet/cross-shareholdings", code, edinet_code, date)
+        except TOOL_API_ERRORS as e:
+            return format_api_error(e)
+        return _shape(
+            rows,
+            with_detail=bool(code or edinet_code),
+            limit=limit,
+            nested=("Report", "Largest", "SecondLargest"),
+        )
+
+    @mcp.tool(annotations=READ_ONLY_API)
+    async def get_edinet_large_volume_shareholders(
+        code: str = "",
+        edinet_code: str = "",
+        date: str = "",
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Large-volume holding reports (大量保有報告書・変更報告書, 5% rule). Standard+.
+
+        Use for 大量保有報告書, 変更報告書, 5%ルール, who crossed 5% or changed a
+        stake in a stock, activist/fund positions. Top level has TotalShsRatio,
+        TotalShsRatioLast, ChgRsn; Hldrs has each holder (HldrName, HldgPurp).
+        code/edinet_code identify the ISSUER of the shares, not the holder.
+        For top-10 holders from annual reports use get_edinet_major_shareholders.
+
+        [Supported plans] Standard / Premium
+
+        Args:
+            code: Stock code of the issuer (4 or 5 digits). Not with edinet_code.
+            edinet_code: EDINET code of the issuer (e.g. E02144). Not with code.
+            date: Submission date (YYYYMMDD or YYYY-MM-DD). Alone it lists the
+                day's filings with holder names but without the Hldrs detail.
+            limit: Newest filings to return (1-100, default 10).
+        """
+        errors = _validate(code, edinet_code, date, limit)
+        if errors:
+            return make_validation_error_response(errors)
+        try:
+            rows = await _fetch("/edinet/large-volume-shareholders", code, edinet_code, date)
+        except TOOL_API_ERRORS as e:
+            return format_api_error(e)
+        return _shape(
+            rows,
+            with_detail=bool(code or edinet_code),
+            limit=limit,
+            nested=("Hldrs",),
+            summarise=lambda r: {"HldrNames": _holder_names(r)},
+        )
