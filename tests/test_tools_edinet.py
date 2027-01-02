@@ -205,19 +205,35 @@ class TestCacheAndErrors:
             await _call("get_edinet_large_volume_shareholders", code="7203")
         assert mock_fn.call_count == 2
 
-    async def test_todays_listing_is_not_cached(self, mock_env):
+    async def test_todays_listing_is_kept_only_briefly(self, mock_env):
         from datetime import datetime
 
         from jquants_mcp.cache.publication import JST
+        from jquants_mcp.cache.store import TTL_24H
+        from jquants_mcp.tools.edinet import _TODAY_TTL_SECONDS
 
         today = datetime.now(JST).strftime("%Y%m%d")
-        mock_fn = AsyncMock(return_value=[_filing("D1", today)])
-        with patch.object(mock_env["client"], "get_all_pages", mock_fn):
-            await _call("get_edinet_large_volume_shareholders", date=today)
-            await _call("get_edinet_large_volume_shareholders", date=today)
+        mock_fn = AsyncMock(return_value=[_filing("D1", today), _filing("D2", today)])
+        with (
+            patch.object(mock_env["client"], "get_all_pages", mock_fn),
+            patch.object(
+                mock_env["cache"], "put_response", wraps=mock_env["cache"].put_response
+            ) as put,
+        ):
+            first = await _call("get_edinet_large_volume_shareholders", date=today, limit=1)
+            await _call(
+                "get_edinet_large_volume_shareholders",
+                date=today,
+                limit=1,
+                offset=first["next_offset"],
+            )
             await _call("get_edinet_large_volume_shareholders", date="20260626")
-            await _call("get_edinet_large_volume_shareholders", date="20260626")
-        assert mock_fn.call_count == 3
+        # Paging through today's listing reuses one fetch
+        assert mock_fn.call_count == 2
+        assert [c.kwargs["ttl_seconds"] for c in put.call_args_list] == [
+            _TODAY_TTL_SECONDS,
+            TTL_24H,
+        ]
 
     async def test_an_issuer_list_is_kept_for_a_shorter_time_than_a_closed_day(self, mock_env):
         from jquants_mcp.cache.store import TTL_6H, TTL_24H

@@ -37,6 +37,9 @@ _MAX_LIMIT = 100
 # user, so an entry must not answer a caller whose plan is below it.
 _MIN_PLAN = "standard"
 
+# Long enough to page through today's listing, short enough to see new filings
+_TODAY_TTL_SECONDS = 600
+
 
 def _validate(code: str, edinet_code: str, date: str, limit: int, offset: int) -> list[str]:
     """Return the validation errors of the shared EDINET query shape."""
@@ -141,12 +144,16 @@ def register(
         rows = await client.get_all_pages(path, params)
         partial = bool(getattr(rows, "truncated", False))
         data = list(rows)
-        # Filings arrive during the day: an answer for today (or an empty or
-        # cut one) must not be frozen. An issuer's list can grow any day, so
-        # it is kept for a shorter time than a closed day's.
-        today = datetime.now(JST).strftime("%Y%m%d")
-        if data and not partial and not (compact_date and compact_date >= today):
-            ttl = TTL_24H if compact_date else TTL_6H
+        # Filings arrive during the day, so today's listing is kept only long
+        # enough for one caller to page through it without the rows shifting.
+        # An empty or cut answer is not kept at all. An issuer's list can grow
+        # any day, so it is kept for a shorter time than a closed day's.
+        if data and not partial:
+            today = datetime.now(JST).strftime("%Y%m%d")
+            if compact_date and compact_date >= today:
+                ttl = _TODAY_TTL_SECONDS
+            else:
+                ttl = TTL_24H if compact_date else TTL_6H
             cache.put_response(cache_key, {"count": len(data), "data": data}, ttl_seconds=ttl)
         return data, partial
 
@@ -167,7 +174,7 @@ def register(
         [Supported plans] Standard / Premium
 
         Args:
-            code: Stock code (4 or 5 digits). Not with edinet_code.
+            code: Stock code (e.g. 7203, 72030, 130A). Not with edinet_code.
             edinet_code: EDINET code of the filer (e.g. E02144). Not with code.
             date: Submission date (YYYYMMDD or YYYY-MM-DD). Alone it lists the
                 day's filings without the Hldrs detail; page with limit/offset.
@@ -215,7 +222,7 @@ def register(
         [Supported plans] Standard / Premium
 
         Args:
-            code: Stock code of the holder (4 or 5 digits). Not with edinet_code.
+            code: Stock code of the holder (e.g. 7203, 72030, 130A). Not with edinet_code.
             edinet_code: EDINET code of the holder (e.g. E02144). Not with code.
             date: Submission date (YYYYMMDD or YYYY-MM-DD). Alone it lists the
                 day's filings without the Report detail.
@@ -264,7 +271,7 @@ def register(
         [Supported plans] Standard / Premium
 
         Args:
-            code: Stock code of the issuer (4 or 5 digits). Not with edinet_code.
+            code: Stock code of the issuer (e.g. 7203, 72030, 130A). Not with edinet_code.
             edinet_code: EDINET code of the issuer (e.g. E02144). Not with code.
             date: Submission date (YYYYMMDD or YYYY-MM-DD). Alone it lists the
                 day's filings with holder names but without the Hldrs detail.
