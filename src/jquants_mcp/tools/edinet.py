@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import datetime
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from ..cache.store import CacheStore, TTL_24H, make_cache_key
+from ..cache.publication import JST
+from ..cache.store import _PLAN_LEVEL, CacheStore, TTL_6H, TTL_24H, make_cache_key
 from ..client import JQuantsClient
 from ..exceptions import (
     TOOL_API_ERRORS,
@@ -31,8 +33,12 @@ _EDINET_CODE_RE = re.compile(r"^E\d{5}$")
 # (0.5-1 MB measured). Without an issuer filter the nested fields are dropped.
 _MAX_LIMIT = 100
 
+# The endpoints need the Standard plan. The response cache is shared by every
+# user, so an entry must not answer a caller whose plan is below it.
+_MIN_PLAN = "standard"
 
-def _validate(code: str, edinet_code: str, date: str, limit: int) -> list[str]:
+
+def _validate(code: str, edinet_code: str, date: str, limit: int, offset: int) -> list[str]:
     """Return the validation errors of the shared EDINET query shape."""
     errors: list[str] = []
     if code and edinet_code:
@@ -51,6 +57,8 @@ def _validate(code: str, edinet_code: str, date: str, limit: int) -> list[str]:
             errors.append(err)
     if not 1 <= limit <= _MAX_LIMIT:
         errors.append(f"limit must be between 1 and {_MAX_LIMIT} (got {limit})")
+    if offset < 0:
+        errors.append(f"offset must be 0 or more (got {offset})")
     return errors
 
 
@@ -74,12 +82,14 @@ def _shape(
     *,
     with_detail: bool,
     limit: int,
+    offset: int,
+    partial: bool,
     nested: tuple[str, ...],
     summarise: Any = None,
 ) -> dict[str, Any]:
-    """Order newest first, cut to ``limit`` and drop nested detail if asked."""
+    """Order newest first, take ``limit`` from ``offset``, drop nested detail if asked."""
     ordered = _newest_first(rows)
-    out = ordered[:limit]
+    out = ordered[offset : offset + limit]
     if not with_detail:
         slim = []
         for row in out:
@@ -89,8 +99,11 @@ def _shape(
             slim.append(kept)
         out = slim
     result: dict[str, Any] = {"count": len(out), "total": len(ordered), "data": out}
-    if len(ordered) > len(out):
+    if offset + len(out) < len(ordered):
         result["truncated"] = True
+        result["next_offset"] = offset + len(out)
+    if partial:
+        result["partial"] = True
     if not with_detail:
         result["detail_omitted"] = True
         result["note"] = "Nested detail omitted; query by code or edinet_code for it."
@@ -104,7 +117,10 @@ def register(
 ) -> None:
     """Register EDINET tools on the MCP server."""
 
-    async def _fetch(path: str, code: str, edinet_code: str, date: str) -> list[dict[str, Any]]:
+    async def _fetch(
+        path: str, code: str, edinet_code: str, date: str
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Return (rows, partial). ``partial`` means the page limit cut the fetch."""
         client: JQuantsClient = await get_client()
         cache: CacheStore = get_cache()
         params: dict[str, str] = {}
@@ -112,15 +128,27 @@ def register(
             params["code"] = code
         if edinet_code:
             params["edinet_code"] = edinet_code
-        if date:
-            params["date"] = date.replace("-", "")
+        compact_date = date.replace("-", "")
+        if compact_date:
+            params["date"] = compact_date
         cache_key = make_cache_key(path, params)
-        cached = cache.get_response(cache_key)
-        if cached is not None:
-            return cached["data"]
-        data = list(await client.get_all_pages(path, params))
-        cache.put_response(cache_key, {"count": len(data), "data": data}, ttl_seconds=TTL_24H)
-        return data
+        # Below the minimum plan the API decides (it refuses), never the cache
+        covered = _PLAN_LEVEL.get(cache._effective_plan(), 0) >= _PLAN_LEVEL[_MIN_PLAN]
+        if covered:
+            cached = cache.get_response(cache_key)
+            if cached is not None:
+                return cached["data"], False
+        rows = await client.get_all_pages(path, params)
+        partial = bool(getattr(rows, "truncated", False))
+        data = list(rows)
+        # Filings arrive during the day: an answer for today (or an empty or
+        # cut one) must not be frozen. An issuer's list can grow any day, so
+        # it is kept for a shorter time than a closed day's.
+        today = datetime.now(JST).strftime("%Y%m%d")
+        if data and not partial and not (compact_date and compact_date >= today):
+            ttl = TTL_24H if compact_date else TTL_6H
+            cache.put_response(cache_key, {"count": len(data), "data": data}, ttl_seconds=ttl)
+        return data, partial
 
     @mcp.tool(annotations=READ_ONLY_API)
     async def get_edinet_major_shareholders(
@@ -128,6 +156,7 @@ def register(
         edinet_code: str = "",
         date: str = "",
         limit: int = 5,
+        offset: int = 0,
     ) -> dict[str, Any]:
         """Major shareholders (大株主の状況) from annual/semi-annual reports. Standard+.
 
@@ -141,20 +170,29 @@ def register(
             code: Stock code (4 or 5 digits). Not with edinet_code.
             edinet_code: EDINET code of the filer (e.g. E02144). Not with code.
             date: Submission date (YYYYMMDD or YYYY-MM-DD). Alone it lists the
-                day's filings without the Hldrs detail.
+                day's filings without the Hldrs detail; page with limit/offset.
             limit: Newest filings to return (1-100, default 5).
+            offset: Filings to skip, newest first (default 0); use next_offset.
+
+        Returns:
+            count, total (filings matched), data. truncated=true: more than limit
+            matched, continue from next_offset. partial=true: the API page limit cut
+            the fetch, total is a lower bound. detail_omitted=true: date-only
+            listing without nested detail.
         """
-        errors = _validate(code, edinet_code, date, limit)
+        errors = _validate(code, edinet_code, date, limit, offset)
         if errors:
             return make_validation_error_response(errors)
         try:
-            rows = await _fetch("/edinet/major-shareholders", code, edinet_code, date)
+            rows, partial = await _fetch("/edinet/major-shareholders", code, edinet_code, date)
         except TOOL_API_ERRORS as e:
             return format_api_error(e)
         return _shape(
             rows,
             with_detail=bool(code or edinet_code),
             limit=limit,
+            offset=offset,
+            partial=partial,
             nested=("Hldrs",),
             summarise=lambda r: {"TopHldrNames": _holder_names(r)[:3]},
         )
@@ -165,6 +203,7 @@ def register(
         edinet_code: str = "",
         date: str = "",
         limit: int = 5,
+        offset: int = 0,
     ) -> dict[str, Any]:
         """Cross-shareholdings (政策保有株式) from annual reports. Standard+.
 
@@ -182,18 +221,27 @@ def register(
                 day's filings without the Report detail.
             limit: Newest filings to return (1-100, default 5; one filing can
                 list hundreds of issues).
+            offset: Filings to skip, newest first (default 0); use next_offset.
+
+        Returns:
+            count, total (filings matched), data. truncated=true: more than limit
+            matched, continue from next_offset. partial=true: the API page limit cut
+            the fetch, total is a lower bound. detail_omitted=true: date-only
+            listing without nested detail.
         """
-        errors = _validate(code, edinet_code, date, limit)
+        errors = _validate(code, edinet_code, date, limit, offset)
         if errors:
             return make_validation_error_response(errors)
         try:
-            rows = await _fetch("/edinet/cross-shareholdings", code, edinet_code, date)
+            rows, partial = await _fetch("/edinet/cross-shareholdings", code, edinet_code, date)
         except TOOL_API_ERRORS as e:
             return format_api_error(e)
         return _shape(
             rows,
             with_detail=bool(code or edinet_code),
             limit=limit,
+            offset=offset,
+            partial=partial,
             nested=("Report", "Largest", "SecondLargest"),
         )
 
@@ -203,6 +251,7 @@ def register(
         edinet_code: str = "",
         date: str = "",
         limit: int = 10,
+        offset: int = 0,
     ) -> dict[str, Any]:
         """Large-volume holding reports (大量保有報告書・変更報告書, 5% rule). Standard+.
 
@@ -220,18 +269,29 @@ def register(
             date: Submission date (YYYYMMDD or YYYY-MM-DD). Alone it lists the
                 day's filings with holder names but without the Hldrs detail.
             limit: Newest filings to return (1-100, default 10).
+            offset: Filings to skip, newest first (default 0); use next_offset.
+
+        Returns:
+            count, total (filings matched), data. truncated=true: more than limit
+            matched, continue from next_offset. partial=true: the API page limit cut
+            the fetch, total is a lower bound. detail_omitted=true: date-only
+            listing without nested detail.
         """
-        errors = _validate(code, edinet_code, date, limit)
+        errors = _validate(code, edinet_code, date, limit, offset)
         if errors:
             return make_validation_error_response(errors)
         try:
-            rows = await _fetch("/edinet/large-volume-shareholders", code, edinet_code, date)
+            rows, partial = await _fetch(
+                "/edinet/large-volume-shareholders", code, edinet_code, date
+            )
         except TOOL_API_ERRORS as e:
             return format_api_error(e)
         return _shape(
             rows,
             with_detail=bool(code or edinet_code),
             limit=limit,
+            offset=offset,
+            partial=partial,
             nested=("Hldrs",),
             summarise=lambda r: {"HldrNames": _holder_names(r)},
         )

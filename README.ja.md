@@ -419,7 +419,7 @@ mcp-stdio serve ... --enable-oauth \
 
 ### EDINET 株主情報 (EDINET Shareholders) — 3ツール
 
-EDINET の提出書類にもとづくデータ。`code` か `edinet_code`（併用不可）を指定すると明細つきの書類を新しい順に返し、`date` だけを指定するとその日の提出書類を明細なしで一覧します。
+EDINET の提出書類にもとづくデータ。`code` か `edinet_code`（併用不可）を指定すると明細つきの書類を新しい順に返し、`date` だけを指定するとその日の提出書類を明細なしで一覧します。`limit` / `offset` で続きを読めます（続きがあるときは `truncated` と `next_offset` を付けます）。`partial: true` は API のページ上限で取得が打ち切られたことを示します。Standard 未満のプランには、共有キャッシュから答えを返しません。
 
 | ツール名 | エンドポイント | 対応プラン | 説明 |
 |---|---|---|---|

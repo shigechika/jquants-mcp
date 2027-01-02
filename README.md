@@ -465,7 +465,7 @@ Per-user API keys additionally require `MCP_ENCRYPTION_KEY` on the server — se
 
 ### EDINET Shareholders (3 tools)
 
-Built from EDINET filings. Give `code` or `edinet_code` (not both) for full filings, newest first; `date` alone lists that day's filings without the nested detail.
+Built from EDINET filings. Give `code` or `edinet_code` (not both) for full filings, newest first; `date` alone lists that day's filings without the nested detail. `limit` / `offset` page through the result (`truncated` and `next_offset` say there is more); `partial: true` means the API page limit cut the fetch. A plan below Standard is never answered from the shared cache.
 
 | Tool | Endpoint | Plan | Description |
 |---|---|---|---|
